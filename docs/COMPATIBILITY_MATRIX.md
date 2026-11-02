@@ -5,6 +5,10 @@ Release framing: **2.15.41 research-scaffold quality maintenance candidate, reta
 
 `2.15.41` restores recognition of the shipped research template's unfilled defaults through existing SCF warnings and readiness blockers. Populated content and code examples remain valid; native scope parsing, public APIs, schemas and SDK support are retained. Targeted source checks pass; independent review, package verification, live adoption and publication remain pending. This does not claim detection of arbitrary English placeholders.
 
+`2.15.40` relinquishes intermediate descriptor ownership before close, including close-then-raise/reuse failures. Coordinated POSIX portalocker/fcntl subprocess guards verify held timeout/exclusion, acquisition after release and bypass sensitivity; all added guards are selected by storage collection. Targeted checks pass. Deadline, cadence, WAL/durability and SDK contracts remain; native Windows, independent delta review, package and live/publication acceptance remain unverified.
+
+`2.15.39` restores Windows fallback capability detection, a shared monotonic lock timeout and descriptor cleanup, including failed replacement-open reuse. Mechanism order, sibling exclusion, polling cadence, sandbox and three-fsync WAL durability remain unchanged. Sixty scoped source checks pass; Windows paths are simulated, not native certification. Faster polling was rejected after CPU/retry and retained-history median regressions; no final performance/SLO guarantee is claimed. Independent review, package, live and publication gates remain pending.
+
 `2.15.38` reduces redundant document-quality parsing while preserving complete native code scopes and quality warnings. Source checks and paired CPU measurements pass; package, review and live gates remain pending.
 
 `2.15.37` preserves bounded validation proof across cooperative same-process WAL interleaving. The 32-journal limit and POSIX signatures remain; unproven pending status, external changes, eviction, failed durability operations and non-POSIX platforms retain authoritative validation. Journal format, locks, permissions, fsync ordering and SDK support are unchanged. This source candidate awaits independent review, package verification, live adoption and publication. Lock contention and external-process costs remain separate limits; no fleet latency or exactly-once claim follows.
@@ -65,6 +69,8 @@ It adds one new governed repair-planning capability and continues to carry the p
 | Core (`scribe-mcp`) | Status | Intended use |
 | --- | --- | --- |
 | `2.15.41` | Source candidate | Recognizes known research-template defaults through existing SCF blockers; targeted checks pass; review/package/live/publication pending. |
+| `2.15.40` | Source candidate | Relinquishes descriptor ownership before close; coordinated POSIX process exclusion and storage guards pass; delta review/package/live/publication pending. |
+| `2.15.39` | Source candidate | File-lock capability/deadline/cleanup and descriptor-reuse repair; polling unchanged, native Windows and review/package/live/publication unverified. |
 | `2.15.38` | Source candidate | Removes redundant quality parsing; component parity and CPU checks pass; review/package/live/publication pending. |
 | `2.15.37` | Source candidate | Bounded cooperative WAL interleaving proof; independent review, package/live and publication checks pending. |
 | `2.15.36` | Retained maintenance | Successful PostgreSQL identity initialization reused per lifecycle; scoped identity, retry and reopen retained. |

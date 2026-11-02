@@ -5,6 +5,14 @@ Coverage: **2.15.41 research-scaffold quality maintenance candidate**
 
 The current delta is confined to recognition in `src/scribe_mcp/doc_management/scaffold_quality.py`, its existing `tests/test_manage_docs_scaffold_quality.py` regression module and six package/runtime/release metadata surfaces. Known unfilled research-template defaults produce existing SCF blockers without changing native scope parsing or valid populated content. Targeted source checks pass; independent review, package verification, live adoption and publication remain pending.
 
+### Retained 2.15.40 evidence
+
+The current repair delta stays in the existing file_lock boundary, WAL test module and six metadata surfaces. Ownership is relinquished before intermediate close, with real descriptor-reuse/error protection and coordinated POSIX portalocker/fcntl process exclusion guards. Storage collection includes the guards; prior functions and WAL-through-EOF source remain. Targeted checks pass. No new dependency, protocol, polling or durability change; no final speedup or native Windows claim. Independent delta review, package/publication and live gates remain pending.
+
+### Retained 2.15.39 evidence
+
+The current delta is confined to the imports and existing `file_lock` region in `src/scribe_mcp/utils/files.py`, added guards and canonical fixture in `tests/test_wal_append.py`, and six package/runtime/release metadata surfaces. It repairs fallback capabilities, shared deadline and resource/descriptor-reuse cleanup; the WAL implementation and subsequent source bytes are unchanged. Sixty scoped source checks pass. The historical faster-polling experiment was rejected; final polling cadence is retained and no speedup/SLO or native Windows claim is made. Independent review, package verification, live adoption and publication remain pending.
+
 ### Retained 2.15.38 evidence
 
 The current delta is confined to `src/scribe_mcp/doc_management/scaffold_quality.py`, `src/scribe_mcp/doc_management/quality/scopes.py`, their two regression modules and six package/runtime/release metadata surfaces. Full scope, context and warning parity and component CPU benefit are verified. Independent review, package verification, live adoption and publication remain pending; no reminder deadline or fleet latency guarantee follows.
