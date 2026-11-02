@@ -1,7 +1,11 @@
 # Release Surface
 
 Updated: **2026-11-02**
-Applies to: **2.15.38 document-quality parsing maintenance candidate**
+Applies to: **2.15.41 research-scaffold quality maintenance candidate**
+
+## 2.15.41 source candidate
+
+Research quality analysis recognizes the shipped template's literal bracket defaults and whole instruction lines through the existing SCF rules. A ready research scaffold now produces blockers; populated research, real dates, links, substantive unchecked work and excluded code examples remain valid. The repair retains native scopes, warning locations, ordering and quality overrides. Targeted source checks pass; independent review, distribution verification, live adoption and publication remain pending. Recognition is limited to known template defaults, with no new parser, cache, API or template-file reads during analysis.
 
 ## 2.15.38 source candidate
 

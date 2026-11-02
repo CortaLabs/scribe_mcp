@@ -56,6 +56,18 @@ _TEMPLATE_PROSE_PATTERNS = [
     r"\bplaceholder\s+text\b",
     r"\btemplate\s+instruction\b",
     r"\badd\s+details\s+here\b",
+    # Literal unfilled defaults from documents/RESEARCH_REPORT_TEMPLATE.md.
+    # Match whole instruction lines, not mentions inside substantive prose.
+    r"(?m)^[ \t]*(?:[-*][ \t]+(?:\[[ xX]\][ \t]+)?)?(?:"
+    r"Identify the focus areas explored during research|"
+    r"Document assumptions, dependencies, or limitations that shaped the research|"
+    r"Capture supporting observations or open follow-ups|"
+    r"List relevant code paths, abstractions, or anti-patterns uncovered|"
+    r"Summarise dependencies across services, databases, or external APIs|"
+    r"Document technical or product risks discovered and mitigation ideas|"
+    r"List concrete follow-up tasks for the team|"
+    r"Highlight strategic improvements informed by the research"
+    r")\.?[ \t]*$",
 ]
 
 _NON_READINESS_DOC_KEYS = {"progress_log", "tool_log", "audit_log"}
@@ -214,6 +226,16 @@ def _looks_like_placeholder_bracket(content: str) -> bool:
         "insert",
         "replace me",
         "your text",
+        # Exact research-template defaults; real dates and authored links/data
+        # continue through the existing bracket exclusions unchanged.
+        "describe the primary research goal",
+        "list critical conclusions or risks",
+        "yyyy-mm-dd — yyyy-mm-dd",
+        "describe the finding",
+        "link to logs, code references, or experiments",
+        "link to supporting material",
+        "link to diagrams, adrs, whitepapers, or related documents",
+        "list supporting artifacts or datasets",
     }
     if normalized in explicit_tokens:
         return True
@@ -398,8 +420,12 @@ def _placeholder_residue_warnings(body: str, *, context: Optional["DocumentConte
         warnings.append(_warning("SCF_PLACEHOLDER_BRACKET", "Bracketed placeholder found in body text.", body, m.start(), "Replace bracketed drafting text with final artifact content."))
 
     for pat in _TEMPLATE_PROSE_PATTERNS:
-        m = re.search(pat, body, re.IGNORECASE)
-        if m and not _in_code_fence(body, m.start(), context=context) and not _is_quoted_line(body, m.start()):
+        # An excluded example must not hide a later real instruction of the
+        # same kind. Preserve one warning and existing pattern-order priority.
+        m = next((candidate for candidate in re.finditer(pat, body, re.IGNORECASE)
+                  if not _in_code_fence(body, candidate.start(), context=context)
+                  and not _is_quoted_line(body, candidate.start())), None)
+        if m:
             warnings.append(_warning("SCF_TEMPLATE_PROSE", "Template prose residue detected.", body, m.start(), "Remove scaffold prose and replace with project-specific evidence."))
             break
 

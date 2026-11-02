@@ -45,7 +45,11 @@ Scribe turns that into a tighter loop:
 
 ## Maintenance candidate
 
-Maintenance candidate: `scribe-mcp 2.15.38` · Updated: `2026-11-02`
+Maintenance candidate: `scribe-mcp 2.15.41` · Updated: `2026-11-02`
+
+Research quality checks now recognize the shipped template's unfilled bracket text and instruction lines, so a ready scaffold produces existing SCF blockers. Populated research, real dates, links, unchecked work and code examples remain valid. Targeted source checks pass; independent review, package verification, live adoption and publication remain pending. Detection covers the known template defaults, not arbitrary English drafting text.
+
+### Retained 2.15.38 evidence
 
 Document quality checks reuse parsed frontmatter and skip irrelevant inline work while preserving native code scopes and complete warnings. Component measurements show lower CPU; package and live verification remain pending.
 
