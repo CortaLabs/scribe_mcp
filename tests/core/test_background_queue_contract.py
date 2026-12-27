@@ -1204,6 +1204,27 @@ class TestSBRScheduler:
             assert "hh" not in served, served
 
     @pytest.mark.asyncio
+    async def test_an_open_turn_earns_no_second_quantum(self, tmp_path):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            module = scheduler_contract()
+            scheduling = module.BackgroundSchedulerV1(store,
+                module.BackgroundSchedulerConfigV1(4, 1, 1, 1, heavy_quantum=2), clock=lambda: now(clock))
+            bound = limits(size=1 << 23, project_size=1 << 22)
+            for n in range(6):
+                await ready(store, intent(clock, "A", n), bound)
+            clock.advance(1)
+            await ready(store, intent(clock, "A", 6, size=8 * 65536), bound)
+            for n in range(20):
+                await ready(store, intent(clock, "c", n, lane="control"), bound)
+            served = []
+            for _ in range(14):
+                row = await scheduling.claim_next("turn", lease_ms=600000)
+                served.append("H" if row.payload_bytes > 65536 else row.lane[0])
+                await finish(store, row)
+            # Six unit jobs leave no credit, so the large job needs four turns.
+            assert "".join(served) == "chhchhchhccccH"
+
+    @pytest.mark.asyncio
     async def test_a_wait_no_claim_call_saw_begin_is_counted(self, tmp_path):
         async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
             clock.advance(1000)
