@@ -126,19 +126,20 @@ def test_research_scaffold_existing_override_semantics():
 
 @pytest.mark.regression
 @pytest.mark.asyncio
-async def test_public_research_scaffold_normal_quality_path(ready_research_scaffold, tmp_path):
+async def test_public_research_scaffold_normal_quality_path(ready_research_scaffold, tmp_path, test_agent):
     from scribe_mcp.state import StateManager
-    from scribe_mcp.tools.manage_docs import manage_docs
-    from test_manage_docs_quality_check import _isolated_server, _seed_runtime_session
+    from test_manage_docs_create_doc import _call_manage_docs, _isolated_server
 
     doc = tmp_path / "RESEARCH_PROBE.md"
     doc.write_text(ready_research_scaffold, encoding="utf-8")
-    project = {"name": "research-probe", "root": str(tmp_path), "docs": {"RESEARCH_PROBE": str(doc)}}
+    project = {"name": "research-probe", "root": str(tmp_path), "docs": {"RESEARCH_PROBE": str(doc)},
+               "progress_log": str(tmp_path / "PROGRESS_LOG.md")}
     state = StateManager(path=tmp_path / "state.json")
     await state.set_current_project(project["name"], project)
-    await _seed_runtime_session(state, "research-scaffold-session", str(tmp_path))
-    with _isolated_server(state, project_root=tmp_path, session_id="research-scaffold-session"):
-        result = await manage_docs(action="quality_check", doc_name="RESEARCH_PROBE", dry_run=True)
+    async with _isolated_server(
+        state, project_root=tmp_path, project_name=project["name"], agent=test_agent,
+    ) as client:
+        result = await _call_manage_docs(client, test_agent, action="quality_check", doc_name="RESEARCH_PROBE", dry_run=True)
     assert result["ok"] is True
     assert result["summary"]["has_blockers"] is True
     assert result["readiness_blockers"]
