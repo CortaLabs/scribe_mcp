@@ -6,7 +6,7 @@ import asyncio
 import math
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from scribe_mcp.background.models import (
@@ -83,9 +83,10 @@ class BackgroundSchedulerMetricsV1:
     """Bounded snapshot of durable queue and scheduler service counters.
 
     Gauges are as of the last claim or recovery. ``starvation_windows_ge_5s``
-    measures waits, not blame: it counts each period of five seconds or more in
-    which a project had claimable work below its own cap, plain saturation
-    included.
+    measures waits, not blame, plain saturation included: it counts a project
+    once when it has waited five seconds or more with claimable work below its
+    cap. A counted wait really happened; a wait may be longer than counted,
+    never shorter. Ready times come from the store's receipts.
     """
 
     ready: int
@@ -101,12 +102,63 @@ class BackgroundSchedulerMetricsV1:
     worker_claims: tuple[tuple[str, int], ...]
 
 
+@dataclass
+class _Turns:
+    """Order, credit and open turns of one level: the lanes, or one lane's projects."""
+
+    order: list[str] = field(default_factory=list)
+    credit: dict[str, int] = field(default_factory=dict)
+    allowance: dict[str, int] = field(default_factory=dict)
+
+    def copy(self) -> _Turns:
+        return _Turns(list(self.order), dict(self.credit), dict(self.allowance))
+
+    def retain(self, present: set[str]) -> None:
+        """Entries without work lose everything; new ones join at the back."""
+        kept = [key for key in self.order if key in present]
+        self.order = kept + sorted(present.difference(kept))
+        self.credit = {key: self.credit.get(key, 0) for key in self.order}
+        self.allowance = {key: value for key, value in self.allowance.items() if key in present}
+
+    def choose(self, costs: dict[str, int], quantum: Callable[[str], int]) -> str:
+        """Return the entry to serve from those in ``costs``; all others are untouched."""
+        for _ in range(2):
+            for key in [key for key in self.order if key in costs]:
+                if key not in self.allowance:
+                    self.credit[key] += quantum(key)
+                    self.allowance[key] = quantum(key)
+                if self.credit[key] >= costs[key]:
+                    return key
+                self._close(key)
+            # Nobody could pay: add the whole rounds in which still nobody could.
+            rounds = min(math.ceil((cost - self.credit[key]) / quantum(key)) for key, cost in costs.items())
+            for key in costs:
+                self.credit[key] += (rounds - 1) * quantum(key)
+        raise AssertionError("an eligible entry is served within one round")
+
+    def charge(self, key: str, cost: int) -> None:
+        self.credit[key] -= cost
+        self.allowance[key] -= cost
+        if self.allowance[key] <= 0:
+            self._close(key)
+
+    def _close(self, key: str) -> None:
+        del self.allowance[key]
+        self.order.remove(key)
+        self.order.append(key)
+
+
 class BackgroundSchedulerV1:
     """Choose eligible receipts with lane DRR and canonical-project DRR.
 
-    Each level keeps an order of turns: a served entry goes to the back once its
-    credit is used, and a blocked entry keeps its place. Caps hold per scheduler
+    Lanes, and the projects within a lane, take turns by one rule. A turn adds
+    the entry's quantum to its credit and may spend that much; an entry that is
+    blocked keeps its place, credit and open turn. Caps hold per scheduler
     instance, so use one instance per store.
+
+    Known limit: a lane's credit is shared by its projects. A project with large
+    jobs whose own cap blocks it at every decision at which the lane could pay
+    can wait without end.
     """
 
     def __init__(
@@ -122,11 +174,13 @@ class BackgroundSchedulerV1:
         self._config = config
         self._clock = clock
         self._lock = asyncio.Lock()
-        self._lane_deficits: dict[BackgroundLane, int] = {}
-        self._lane_order: list[BackgroundLane] = []
-        self._project_deficits: dict[tuple[BackgroundLane, str], int] = {}
-        self._project_orders: dict[BackgroundLane, list[str]] = {}
-        self._eligible_since: dict[str, datetime] = {}
+        self._lane_turns = _Turns()
+        self._project_turns: dict[BackgroundLane, _Turns] = {}
+        # Starvation: no wait is dated before the floor, a project's last service
+        # or the last decision that saw it at its cap or just after.
+        self._floor = self._now()
+        self._floors: dict[str, datetime] = {}
+        self._capped: set[str] = set()
         self._starved_projects: set[str] = set()
         self._project_starts: Counter[str] = Counter()
         self._worker_claims: Counter[str] = Counter()
@@ -150,17 +204,19 @@ class BackgroundSchedulerV1:
         async with self._lock:
             now = self._now()
             snapshot = await self._store.recover(now)
-            self._lane_deficits.clear()
-            self._project_deficits.clear()
-            self._lane_order.clear()
-            self._project_orders.clear()
+            self._lane_turns = _Turns()
+            self._project_turns = {}
+            self._floor = now
+            self._floors = {}
+            self._capped = set()
+            self._starved_projects = set()
             self._update_metrics(snapshot, now)
             return snapshot
 
     async def claim_next(self, worker_id: str, *, lease_ms: int) -> DurableOperationReceiptV1 | None:
         """Claim the next eligible partition through the C-08 store facade.
 
-        Turn orders and deficits are restored when the store's claim raises. Treat
+        Turns are restored when the store's claim raises or returns nothing. Treat
         any exception as possibly having leased a row: a clock or recovery
         failure (or cancellation) after a successful claim loses the receipt
         until its lease expires.
@@ -172,10 +228,10 @@ class BackgroundSchedulerV1:
             now = self._now()
             snapshot = await self._store.recover(now)
             claimable = self._claimable_partitions(snapshot, now)
-            self._retain_claimable(claimable)
+            self._retain_turns(claimable)
             candidates = self._uncapped_partitions(claimable, snapshot)
             # Before the claim, so that a wait ending in service is still measured.
-            self._observe_waits({project for _, project in candidates}, now)
+            self._observe_waits(snapshot, claimable, now)
 
             excluded: set[tuple[BackgroundLane, str]] = set()
             attempts = len(candidates)
@@ -201,7 +257,9 @@ class BackgroundSchedulerV1:
                     excluded.add((lane, project_key))
                     continue
 
-                self._charge(lane, project_key, receipt, claimable)
+                cost = self._job_cost(receipt.payload_bytes)
+                self._lane_turns.charge(lane, cost)
+                self._project_turns[lane].charge(project_key, cost)
                 self._project_starts[project_key] += 1
                 if (
                     worker_id not in self._worker_claims
@@ -209,9 +267,9 @@ class BackgroundSchedulerV1:
                 ):
                     self._worker_claims.pop(next(iter(self._worker_claims)))
                 self._worker_claims[worker_id] += 1
-                self._eligible_since.pop(project_key, None)
-                self._starved_projects.discard(project_key)
                 after_now = self._now()
+                self._floors[project_key] = after_now
+                self._starved_projects.discard(project_key)
                 self._update_metrics(await self._store.recover(after_now), after_now)
                 return receipt
 
@@ -234,36 +292,12 @@ class BackgroundSchedulerV1:
             worker_claims=tuple(sorted(self._worker_claims.items())),
         )
 
-    def _retain_claimable(self, claimable) -> None:
-        """Keep turns and credit only for claimable work, caps and capacity aside."""
-        heads = {key: self._job_cost(rows[0].payload_bytes) for key, rows in claimable.items()}
-        lane_heads: dict[BackgroundLane, int] = {}
-        for (lane, _), cost in heads.items():
-            lane_heads[lane] = max(cost, lane_heads.get(lane, 0))
-        # Credit saved for a job that has since gone must not buy a long burst.
-        self._lane_deficits = {
-            lane: min(value, max(lane_heads[lane], self._lane_quantum(lane)))
-            for lane, value in self._lane_deficits.items()
-            if lane in lane_heads
-        }
-        self._project_deficits = {
-            key: min(value, max(heads[key], self._project_weight(key[1])))
-            for key, value in self._project_deficits.items()
-            if key in heads
-        }
-        self._lane_order = self._retain_order(self._lane_order, set(lane_heads))
-        self._project_orders = {
-            lane: self._retain_order(
-                self._project_orders.get(lane, []),
-                {project for candidate_lane, project in heads if candidate_lane == lane},
-            )
-            for lane in lane_heads
-        }
-
-    @staticmethod
-    def _retain_order(order, present):
-        kept = [key for key in order if key in present]
-        return kept + sorted(present.difference(kept))
+    def _retain_turns(self, claimable) -> None:
+        lanes = {lane for lane, _ in claimable}
+        self._lane_turns.retain(lanes)
+        self._project_turns = {lane: self._project_turns.get(lane, _Turns()) for lane in lanes}
+        for lane, turns in self._project_turns.items():
+            turns.retain({project for candidate_lane, project in claimable if candidate_lane == lane})
 
     @staticmethod
     def _active_leases(snapshot):
@@ -334,70 +368,22 @@ class BackgroundSchedulerV1:
         return dict(self._config.project_weights).get(project_key, 1)
 
     def _choose(self, candidates):
-        """Pick a lane and project by DRR; only the chosen lane's project turns move."""
+        """Pick a lane and project; only the chosen lane's project turns change."""
         if not candidates:
             return None
-        choices = {}
+        trials = {}
         for lane in {candidate_lane for candidate_lane, _ in candidates}:
             costs = {
                 project: self._job_cost(rows[0].payload_bytes)
                 for (candidate_lane, project), rows in candidates.items()
                 if candidate_lane == lane
             }
-            order = list(self._project_orders[lane])
-            deficits = {project: self._project_deficits.get((lane, project), 0) for project in costs}
-            project = self._next_turn(order, costs, self._project_weight, deficits)
-            choices[lane] = (project, costs[project], order, deficits)
-        lane = self._next_turn(
-            self._lane_order,
-            {lane: choice[1] for lane, choice in choices.items()},
-            self._lane_quantum,
-            self._lane_deficits,
-        )
-        project, _, order, deficits = choices[lane]
-        self._project_orders[lane] = order
-        self._project_deficits.update({(lane, key): value for key, value in deficits.items()})
+            turns = self._project_turns[lane].copy()
+            project = turns.choose(costs, self._project_weight)
+            trials[lane] = (project, costs[project], turns)
+        lane = self._lane_turns.choose({lane: trial[1] for lane, trial in trials.items()}, self._lane_quantum)
+        project, _, self._project_turns[lane] = trials[lane]
         return lane, project
-
-    @classmethod
-    def _next_turn(cls, order, costs, quantum, deficits):
-        """One deficit round robin over the eligible entries of an order of turns."""
-        # Jump the complete rounds in which no entry could be served.
-        rounds = min(
-            max(1, math.ceil((cost - deficits.get(key, 0)) / quantum(key))) for key, cost in costs.items()
-        )
-        for key in costs:
-            deficits[key] = deficits.get(key, 0) + (rounds - 1) * quantum(key)
-        for key in [key for key in order if key in costs]:
-            if deficits[key] < costs[key]:
-                deficits[key] += quantum(key)
-            if deficits[key] >= costs[key]:
-                return key
-            cls._to_back(order, key)
-        raise AssertionError("an eligible entry is always served within one round")
-
-    @staticmethod
-    def _to_back(order, key) -> None:
-        order.remove(key)
-        order.append(key)
-
-    def _charge(self, lane, project_key, receipt, claimable) -> None:
-        """Charge the claim and send each level to the back once its credit is used."""
-        cost = self._job_cost(receipt.payload_bytes)
-        partition = (lane, project_key)
-        self._lane_deficits[lane] -= cost
-        self._project_deficits[partition] -= cost
-        heads = {}
-        for (candidate_lane, project), rows in claimable.items():
-            if candidate_lane != lane:
-                continue
-            head = next((row for row in rows if row.operation_id != receipt.operation_id), None)
-            if head is not None:
-                heads[project] = self._job_cost(head.payload_bytes)
-        if project_key not in heads or self._project_deficits[partition] < heads[project_key]:
-            self._to_back(self._project_orders[lane], project_key)
-        if not heads or self._lane_deficits[lane] < min(heads.values()):
-            self._to_back(self._lane_order, lane)
 
     def _update_metrics(self, snapshot, now) -> None:
         self._ready = sum(receipt.state == "ready" for receipt in snapshot.receipts)
@@ -415,25 +401,45 @@ class BackgroundSchedulerV1:
         self._project_starts = Counter(
             {project: count for project, count in self._project_starts.items() if project in known}
         )
-        waiting = self._uncapped_partitions(self._claimable_partitions(snapshot, now), snapshot)
-        self._observe_waits({project for _, project in waiting}, now)
+        self._observe_waits(snapshot, self._claimable_partitions(snapshot, now), now)
 
-    def _observe_waits(self, waiting, now) -> None:
-        """Keep one window per waiting project and count it once at five seconds."""
-        self._eligible_since = {project: self._eligible_since.get(project, now) for project in waiting}
-        self._starved_projects &= waiting
-        for project, since in self._eligible_since.items():
+    def _observe_waits(self, snapshot, claimable, now) -> None:
+        """Count each project once that has waited five seconds since it could be served."""
+        active = Counter(receipt.canonical_project_key for receipt in self._active_leases(snapshot))
+        capped = {
+            project for project, count in active.items() if count >= self._config.max_project_concurrency
+        }
+        for project in capped | self._capped:
+            self._floors[project] = now
+        self._capped = capped
+
+        ready: dict[str, datetime] = {}
+        for (_, project), rows in claimable.items():
+            earliest = min(self._ready_time(row) for row in rows)
+            ready[project] = min(earliest, ready.get(project, earliest))
+        self._starved_projects &= ready.keys() - capped
+        for project, earliest in ready.items():
+            since = max(earliest, self._floors.get(project, self._floor), self._floor)
             if now - since >= timedelta(seconds=5) and project not in self._starved_projects:
                 self._starved_projects.add(project)
                 self._starvation_windows_ge_5s += 1
 
+        known = {receipt.canonical_project_key for receipt in snapshot.receipts}
+        self._floors = {project: floor for project, floor in self._floors.items() if project in known}
+
+    @staticmethod
+    def _ready_time(receipt) -> datetime:
+        if receipt.state == "ready":
+            return receipt.updated_at
+        if receipt.state == "retry_wait":
+            return max(receipt.next_attempt_at, receipt.updated_at)
+        return receipt.lease_expires_at
+
     def _scheduler_state(self):
         return (
-            dict(self._lane_deficits),
-            list(self._lane_order),
-            dict(self._project_deficits),
-            {lane: list(order) for lane, order in self._project_orders.items()},
+            self._lane_turns.copy(),
+            {lane: turns.copy() for lane, turns in self._project_turns.items()},
         )
 
     def _restore_scheduler_state(self, state) -> None:
-        self._lane_deficits, self._lane_order, self._project_deficits, self._project_orders = state
+        self._lane_turns, self._project_turns = state
