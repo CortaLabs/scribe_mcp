@@ -55,6 +55,11 @@ os.environ["SCRIBE_STATE_PATH"] = str(_state_path)
 # This keeps the suite hermetic and prevents workers from contending with one
 # another or with a developer's live Scribe database.
 os.environ["SCRIBE_DB_PATH"] = str(_state_dir / "scribe_projects.db")
+# Importing the server resolves the storage mode, and the product default needs
+# PostgreSQL. Default the suite to standalone SQLite so it also starts on a clean
+# machine. An explicit setting still wins.
+os.environ.setdefault("SCRIBE_MODE", "standalone")
+os.environ.setdefault("SCRIBE_STORAGE_BACKEND", "sqlite")
 
 
 def _is_within(path: Path, root: Path) -> bool:
