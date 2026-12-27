@@ -392,3 +392,141 @@ async def test_document_mutation_locks_deduplicate_sort_and_reverse_release(
     released = [name for operation, name in events if operation == "release"]
     assert acquired == sorted(acquired)
     assert released == list(reversed(acquired))
+
+
+# --- What a failure says once a write may have happened ----------------------
+
+_MAY_HAVE_CHANGED = "The document may have been changed. Read it before retrying."
+
+
+class FailingExecutor(Executor):
+    """Writes, then fails in the way a test selects."""
+
+    def __init__(self, failure: str) -> None:
+        super().__init__(initial={"sha256": "before"}, after={"sha256": "other"})
+        self.failure = failure
+
+    async def execute_retained_intent(self, **kwargs):
+        result = await super().execute_retained_intent(**kwargs)
+        if self.failure == "exception":
+            raise RuntimeError("private details")
+        if self.failure == "policy":
+            raise PermissionError("private details")
+        return result
+
+
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        ("check", "APPLY_RECEIPT_RECOVERY_REQUIRED"),
+        ("exception", "APPLY_RECEIPT_RECOVERY_REQUIRED"),
+        ("policy", "APPLY_RECEIPT_POLICY_DENIED"),
+    ],
+)
+async def test_failure_after_execution_says_the_document_may_have_changed(
+    tmp_path: Path, failure: str, code: str
+) -> None:
+    root, storage, service, affordance = await _issued(tmp_path)
+    executor = FailingExecutor(failure)
+
+    result = await service.apply(
+        receipt=affordance.receipt, execution_context=_context(root), executor=executor
+    )
+
+    assert result["code"] == code
+    assert result["error"] == _MAY_HAVE_CHANGED
+    record = next(iter(storage.records.values()))
+    if code == "APPLY_RECEIPT_RECOVERY_REQUIRED":
+        assert record.state == "applying"
+    again = await service.apply(
+        receipt=affordance.receipt, execution_context=_context(root), executor=executor
+    )
+    assert again["ok"] is False
+    assert again["error"] == _MAY_HAVE_CHANGED
+    assert executor.execute_calls == 1
+
+
+@pytest.mark.parametrize("flag", ["fail_finalize", "reject_finalize"])
+async def test_failed_finalization_after_a_write_says_it_may_have_changed(
+    tmp_path: Path, flag: str
+) -> None:
+    root, storage, service, affordance = await _issued(tmp_path)
+    setattr(storage, flag, True)
+    executor = Executor(initial={"sha256": "before"}, after={"sha256": "after"})
+
+    result = await service.apply(
+        receipt=affordance.receipt, execution_context=_context(root), executor=executor
+    )
+
+    assert result["ok"] is False
+    assert result["error"] == _MAY_HAVE_CHANGED
+
+
+async def test_refusal_before_any_write_does_not_say_it_may_have_changed(
+    tmp_path: Path,
+) -> None:
+    root, _, service, affordance = await _issued(tmp_path)
+    executor = Executor(initial={"sha256": "changed"}, after={"sha256": "after"})
+
+    result = await service.apply(
+        receipt=affordance.receipt, execution_context=_context(root), executor=executor
+    )
+
+    assert result == {"ok": False, "code": "APPLY_RECEIPT_TARGET_DRIFT", "replayed": False}
+    assert executor.execute_calls == 0
+
+
+def _as_version_one(storage: MemoryReceiptStorage, **changes: object) -> None:
+    token, record = next(iter(storage.records.items()))
+    storage.records[token] = replace(record, receipt_version=1, **changes)
+
+
+def _interrupted() -> dict[str, object]:
+    return {
+        "state": "applying",
+        "fence": 1,
+        "apply_lease_expires_at": datetime.now(timezone.utc) - timedelta(seconds=1),
+    }
+
+
+async def test_applied_version_one_receipt_still_replays(tmp_path: Path) -> None:
+    root, storage, service, affordance = await _issued(tmp_path)
+    executor = Executor(initial={"sha256": "before"}, after={"sha256": "after"})
+    await service.apply(
+        receipt=affordance.receipt, execution_context=_context(root), executor=executor
+    )
+    _as_version_one(storage)
+
+    result = await service.apply(
+        receipt=affordance.receipt, execution_context=_context(root), executor=executor
+    )
+
+    assert result["code"] == "APPLY_RECEIPT_REPLAYED"
+    assert executor.execute_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("current", "code", "text"),
+    [
+        ("after", "APPLY_RECEIPT_REPLAYED", None),
+        ("changed", "APPLY_RECEIPT_RECOVERY_REQUIRED", "may have been changed"),
+        ("before", "APPLY_RECEIPT_INVALID", "new preview"),
+    ],
+)
+async def test_interrupted_version_one_receipt_is_judged_by_the_document(
+    tmp_path: Path, current: str, code: str, text: str | None
+) -> None:
+    root, storage, service, affordance = await _issued(tmp_path)
+    _as_version_one(storage, **_interrupted())
+    executor = Executor(initial={"sha256": current}, after={"sha256": "after"})
+
+    result = await service.apply(
+        receipt=affordance.receipt, execution_context=_context(root), executor=executor
+    )
+
+    assert result["code"] == code
+    assert executor.execute_calls == 0
+    if text is None:
+        assert "error" not in result
+    else:
+        assert text in result["error"]
