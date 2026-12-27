@@ -267,9 +267,15 @@ class BackgroundSchedulerV1:
                 ):
                     self._worker_claims.pop(next(iter(self._worker_claims)))
                 self._worker_claims[worker_id] += 1
-                after_now = self._now()
-                self._floors[project_key] = after_now
+                # Recorded from this snapshot, so a failing read below cannot lose it.
+                self._floors[project_key] = now
                 self._starved_projects.discard(project_key)
+                running = sum(
+                    lease.canonical_project_key == project_key for lease in self._active_leases(snapshot)
+                )
+                if running + 1 >= self._config.max_project_concurrency:
+                    self._capped.add(project_key)
+                after_now = self._now()
                 self._update_metrics(await self._store.recover(after_now), after_now)
                 return receipt
 

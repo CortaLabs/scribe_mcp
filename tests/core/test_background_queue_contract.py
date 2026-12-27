@@ -1272,6 +1272,29 @@ class TestSBRScheduler:
             assert scheduling.metrics_snapshot().starvation_windows_ge_5s == 0
 
     @pytest.mark.asyncio
+    async def test_a_failed_read_after_the_claim_keeps_the_cap_mark(self, tmp_path, monkeypatch):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            await ready(store, intent(clock, "A", 0), bound)
+            recover, reads = store.recover, []
+
+            async def failing_second_read(at):
+                reads.append(at)
+                if len(reads) == 2:
+                    raise RuntimeError("read")
+                return await recover(at)
+
+            monkeypatch.setattr(store, "recover", failing_second_read)
+            with pytest.raises(RuntimeError):
+                await scheduling.claim_next("long", lease_ms=600000)
+            clock.advance(1000)
+            await ready(store, intent(clock, "A", 1), bound)
+            clock.advance(19000)
+            leased = next(row for row in (await recover(now(clock))).receipts if row.state == "leased")
+            await finish(store, leased)
+            assert await scheduling.claim_next("next", lease_ms=600000) is not None
+            assert scheduling.metrics_snapshot().starvation_windows_ge_5s == 0
+
+    @pytest.mark.asyncio
     async def test_service_ends_a_wait_also_below_a_higher_project_cap(self, tmp_path):
         async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
             module = scheduler_contract()
