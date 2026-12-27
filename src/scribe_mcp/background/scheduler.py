@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -81,7 +80,13 @@ class BackgroundSchedulerConfigV1:
 
 @dataclass(frozen=True)
 class BackgroundSchedulerMetricsV1:
-    """Bounded snapshot of durable queue and scheduler service counters."""
+    """Bounded snapshot of durable queue and scheduler service counters.
+
+    Gauges are as of the last claim or recovery. ``starvation_windows_ge_5s``
+    measures waits, not blame: it counts each period of five seconds or more in
+    which a project had claimable work below its own cap, plain saturation
+    included.
+    """
 
     ready: int
     retry_wait: int
@@ -97,7 +102,12 @@ class BackgroundSchedulerMetricsV1:
 
 
 class BackgroundSchedulerV1:
-    """Choose eligible receipts with lane DRR and canonical-project DRR."""
+    """Choose eligible receipts with lane DRR and canonical-project DRR.
+
+    Each level keeps an order of turns: a served entry goes to the back once its
+    credit is used, and a blocked entry keeps its place. Caps hold per scheduler
+    instance, so use one instance per store.
+    """
 
     def __init__(
         self,
@@ -113,9 +123,9 @@ class BackgroundSchedulerV1:
         self._clock = clock
         self._lock = asyncio.Lock()
         self._lane_deficits: dict[BackgroundLane, int] = {}
-        self._lane_cursor: BackgroundLane | None = None
+        self._lane_order: list[BackgroundLane] = []
         self._project_deficits: dict[tuple[BackgroundLane, str], int] = {}
-        self._project_cursors: dict[BackgroundLane, str | None] = {}
+        self._project_orders: dict[BackgroundLane, list[str]] = {}
         self._eligible_since: dict[str, datetime] = {}
         self._starved_projects: set[str] = set()
         self._project_starts: Counter[str] = Counter()
@@ -142,17 +152,15 @@ class BackgroundSchedulerV1:
             snapshot = await self._store.recover(now)
             self._lane_deficits.clear()
             self._project_deficits.clear()
-            self._lane_cursor = None
-            self._project_cursors.clear()
-            claimable = self._claimable_partitions(snapshot, now)
-            uncapped = self._uncapped_partitions(claimable, snapshot)
-            self._update_metrics(snapshot, now, {project for _, project in uncapped})
+            self._lane_order.clear()
+            self._project_orders.clear()
+            self._update_metrics(snapshot, now)
             return snapshot
 
     async def claim_next(self, worker_id: str, *, lease_ms: int) -> DurableOperationReceiptV1 | None:
         """Claim the next eligible partition through the C-08 store facade.
 
-        Cursors and deficits are restored when the store's claim raises. Treat
+        Turn orders and deficits are restored when the store's claim raises. Treat
         any exception as possibly having leased a row: a clock or recovery
         failure (or cancellation) after a successful claim loses the receipt
         until its lease expires.
@@ -166,6 +174,8 @@ class BackgroundSchedulerV1:
             claimable = self._claimable_partitions(snapshot, now)
             self._retain_claimable(claimable)
             candidates = self._uncapped_partitions(claimable, snapshot)
+            # Before the claim, so that a wait ending in service is still measured.
+            self._observe_waits({project for _, project in candidates}, now)
 
             excluded: set[tuple[BackgroundLane, str]] = set()
             attempts = len(candidates)
@@ -178,7 +188,7 @@ class BackgroundSchedulerV1:
                 choice = self._choose(eligible)
                 if choice is None:
                     break
-                lane, project_key, _expected_cost = choice
+                lane, project_key = choice
                 try:
                     receipt = await self._store.claim(
                         BackgroundPartitionV1(project_key, lane), worker_id, lease_ms
@@ -191,18 +201,7 @@ class BackgroundSchedulerV1:
                     excluded.add((lane, project_key))
                     continue
 
-                actual_cost = self._job_cost(receipt.payload_bytes)
-                self._lane_deficits[lane] = self._lane_deficits.get(lane, 0) - actual_cost
-                project_partition = (lane, project_key)
-                self._project_deficits[project_partition] = (
-                    self._project_deficits.get(project_partition, 0) - actual_cost
-                )
-                remaining = {
-                    partition: [row for row in rows if row.operation_id != receipt.operation_id]
-                    for partition, rows in eligible.items()
-                }
-                remaining = {partition: rows for partition, rows in remaining.items() if rows}
-                self._advance_after_claim(lane, project_key, remaining, claimable)
+                self._charge(lane, project_key, receipt, claimable)
                 self._project_starts[project_key] += 1
                 if (
                     worker_id not in self._worker_claims
@@ -210,15 +209,13 @@ class BackgroundSchedulerV1:
                 ):
                     self._worker_claims.pop(next(iter(self._worker_claims)))
                 self._worker_claims[worker_id] += 1
-                after_now = self._now()
-                after = await self._store.recover(after_now)
-                waiting = self._uncapped_partitions(self._claimable_partitions(after, after_now), after)
-                self._eligible_since[project_key] = after_now
+                self._eligible_since.pop(project_key, None)
                 self._starved_projects.discard(project_key)
-                self._update_metrics(after, after_now, {project for _, project in waiting})
+                after_now = self._now()
+                self._update_metrics(await self._store.recover(after_now), after_now)
                 return receipt
 
-            self._update_metrics(snapshot, now, {project for _, project in candidates})
+            self._update_metrics(snapshot, now)
             return None
 
     def metrics_snapshot(self) -> BackgroundSchedulerMetricsV1:
@@ -238,16 +235,44 @@ class BackgroundSchedulerV1:
         )
 
     def _retain_claimable(self, claimable) -> None:
-        """Drop DRR state only where no claimable work remains, caps and capacity aside."""
-        self._project_deficits = {
-            key: value for key, value in self._project_deficits.items() if key in claimable
+        """Keep turns and credit only for claimable work, caps and capacity aside."""
+        heads = {key: self._job_cost(rows[0].payload_bytes) for key, rows in claimable.items()}
+        lane_heads: dict[BackgroundLane, int] = {}
+        for (lane, _), cost in heads.items():
+            lane_heads[lane] = max(cost, lane_heads.get(lane, 0))
+        # Credit saved for a job that has since gone must not buy a long burst.
+        self._lane_deficits = {
+            lane: min(value, max(lane_heads[lane], self._lane_quantum(lane)))
+            for lane, value in self._lane_deficits.items()
+            if lane in lane_heads
         }
-        cursors: dict[BackgroundLane, str | None] = {}
-        for lane, cursor in self._project_cursors.items():
-            projects = sorted(project for candidate_lane, project in claimable if candidate_lane == lane)
-            if projects:
-                cursors[lane] = self._cycle_from(projects, cursor)[0]
-        self._project_cursors = cursors
+        self._project_deficits = {
+            key: min(value, max(heads[key], self._project_weight(key[1])))
+            for key, value in self._project_deficits.items()
+            if key in heads
+        }
+        self._lane_order = self._retain_order(self._lane_order, set(lane_heads))
+        self._project_orders = {
+            lane: self._retain_order(
+                self._project_orders.get(lane, []),
+                {project for candidate_lane, project in heads if candidate_lane == lane},
+            )
+            for lane in lane_heads
+        }
+
+    @staticmethod
+    def _retain_order(order, present):
+        kept = [key for key in order if key in present]
+        return kept + sorted(present.difference(kept))
+
+    @staticmethod
+    def _active_leases(snapshot):
+        reclaimable = set(snapshot.reclaimable_operation_ids)
+        return [
+            receipt
+            for receipt in snapshot.receipts
+            if receipt.state == "leased" and receipt.operation_id not in reclaimable
+        ]
 
     def _claimable_partitions(
         self,
@@ -269,11 +294,8 @@ class BackgroundSchedulerV1:
 
     def _uncapped_partitions(self, claimable, snapshot):
         """Return the claimable partitions whose project is below its concurrency cap."""
-        reclaimable = set(snapshot.reclaimable_operation_ids)
         active_by_project: Counter[str] = Counter(
-            receipt.canonical_project_key
-            for receipt in snapshot.receipts
-            if receipt.state == "leased" and receipt.operation_id not in reclaimable
+            receipt.canonical_project_key for receipt in self._active_leases(snapshot)
         )
         return {
             partition: rows
@@ -282,34 +304,25 @@ class BackgroundSchedulerV1:
         }
 
     def _capacity_eligible(self, candidates, snapshot):
-        reclaimable = set(snapshot.reclaimable_operation_ids)
-        active = [
-            receipt
-            for receipt in snapshot.receipts
-            if receipt.state == "leased" and receipt.operation_id not in reclaimable
-        ]
-        if len(active) >= self._config.global_concurrency:
+        active = self._active_leases(snapshot)
+        free = self._config.global_concurrency - len(active)
+        if free <= 0:
             return {}
         active_by_lane = Counter(receipt.lane for receipt in active)
+        shared = self._config.global_concurrency - self._config.control_reserved_slots
         # Durable and heavy share what the control reserve leaves, queued control or not.
-        non_control_full = len(active) - active_by_lane["control"] >= (
-            self._config.global_concurrency - self._config.control_reserved_slots
+        shared_full = active_by_lane["durable"] + active_by_lane["heavy"] >= shared
+        heavy_full = active_by_lane["heavy"] >= max(0, shared - self._config.durable_reserved_slots)
+        # Control may not take a slot that waiting durable work has reserved.
+        control_full = any(lane == "durable" for lane, _ in candidates) and (
+            free - 1 < self._config.durable_reserved_slots - active_by_lane["durable"]
         )
-        result = {}
-        heavy_limit = max(
-            0,
-            self._config.global_concurrency
-            - self._config.control_reserved_slots
-            - self._config.durable_reserved_slots,
-        )
-        for partition, rows in candidates.items():
-            lane, _ = partition
-            if lane == "heavy" and active_by_lane["heavy"] >= heavy_limit:
-                continue
-            if lane != "control" and non_control_full:
-                continue
-            result[partition] = rows
-        return result
+        blocked = {
+            "control": control_full,
+            "durable": shared_full,
+            "heavy": shared_full or heavy_full,
+        }
+        return {partition: rows for partition, rows in candidates.items() if not blocked[partition[0]]}
 
     def _job_cost(self, payload_bytes: int) -> int:
         return max(1, (payload_bytes + self._config.payload_quantum_bytes - 1) // self._config.payload_quantum_bytes)
@@ -321,125 +334,72 @@ class BackgroundSchedulerV1:
         return dict(self._config.project_weights).get(project_key, 1)
 
     def _choose(self, candidates):
-        lanes = [lane for lane in _LANES if any(candidate_lane == lane for candidate_lane, _ in candidates)]
-        if not lanes:
+        """Pick a lane and project by DRR; only the chosen lane's project turns move."""
+        if not candidates:
             return None
-        lane_order = self._cycle_from(lanes, self._lane_cursor)
-        candidate_by_lane = {}
-
-        for lane in lane_order:
-            project_choice = self._peek_project(lane, candidates)
-            if project_choice is None:
-                self._advance_lane(lane, lanes)
-                continue
-            project_key, cost, project_state = project_choice
-            deficit = self._lane_deficits.get(lane, 0)
-            if deficit < cost:
-                deficit += self._lane_quantum(lane)
-                self._lane_deficits[lane] = deficit
-            if deficit >= cost:
-                self._project_deficits.update(project_state[0])
-                self._project_cursors.update(project_state[1])
-                self._lane_cursor = lane
-                return lane, project_key, cost
-            candidate_by_lane[lane] = (project_key, cost, project_state)
-            self._advance_lane(lane, lanes)
-
-        # All visited lanes received one quantum. Jump the minimum complete
-        # number of DRR rounds needed for any candidate to become serviceable.
-        if not candidate_by_lane:
-            return None
-        rounds = min(
-            max(1, math.ceil((cost - self._lane_deficits.get(lane, 0)) / self._lane_quantum(lane)))
-            for lane, (_, cost, _) in candidate_by_lane.items()
+        choices = {}
+        for lane in {candidate_lane for candidate_lane, _ in candidates}:
+            costs = {
+                project: self._job_cost(rows[0].payload_bytes)
+                for (candidate_lane, project), rows in candidates.items()
+                if candidate_lane == lane
+            }
+            order = list(self._project_orders[lane])
+            deficits = {project: self._project_deficits.get((lane, project), 0) for project in costs}
+            project = self._next_turn(order, costs, self._project_weight, deficits)
+            choices[lane] = (project, costs[project], order, deficits)
+        lane = self._next_turn(
+            self._lane_order,
+            {lane: choice[1] for lane, choice in choices.items()},
+            self._lane_quantum,
+            self._lane_deficits,
         )
-        for lane in candidate_by_lane:
-            self._lane_deficits[lane] += (rounds - 1) * self._lane_quantum(lane)
-        for lane in self._cycle_from(lanes, self._lane_cursor):
-            if lane not in candidate_by_lane:
-                continue
-            project_key, cost, project_state = candidate_by_lane[lane]
-            if self._lane_deficits[lane] < cost:
-                self._lane_deficits[lane] += self._lane_quantum(lane)
-            if self._lane_deficits[lane] >= cost:
-                self._project_deficits.update(project_state[0])
-                self._project_cursors.update(project_state[1])
-                self._lane_cursor = lane
-                return lane, project_key, cost
-            self._advance_lane(lane, lanes)
-        return None
+        project, _, order, deficits = choices[lane]
+        self._project_orders[lane] = order
+        self._project_deficits.update({(lane, key): value for key, value in deficits.items()})
+        return lane, project
 
-    def _peek_project(self, lane, candidates):
-        projects = sorted(project for candidate_lane, project in candidates if candidate_lane == lane)
-        if not projects:
-            return None
-        cursor = self._project_cursors.get(lane)
-        deficits = dict(self._project_deficits)
-        cursors = dict(self._project_cursors)
-        cursors[lane] = cursor
-        candidates_by_project = {
-            project: candidates[(lane, project)][0]
-            for project in projects
-        }
-        weights = {project: self._project_weight(project) for project in projects}
-
-        for project in self._cycle_from(projects, cursor):
-            cost = self._job_cost(candidates_by_project[project].payload_bytes)
-            key = (lane, project)
-            deficit = deficits.get(key, 0)
-            if deficit < cost:
-                deficit += weights[project]
-            deficits[key] = deficit
-            if deficit >= cost:
-                cursors[lane] = project
-                return project, cost, (deficits, cursors)
-            cursors[lane] = self._next(project, projects)
-
+    @classmethod
+    def _next_turn(cls, order, costs, quantum, deficits):
+        """One deficit round robin over the eligible entries of an order of turns."""
+        # Jump the complete rounds in which no entry could be served.
         rounds = min(
-            max(1, math.ceil((self._job_cost(candidates_by_project[project].payload_bytes)
-                              - deficits.get((lane, project), 0)) / weights[project]))
-            for project in projects
+            max(1, math.ceil((cost - deficits.get(key, 0)) / quantum(key))) for key, cost in costs.items()
         )
-        for project in projects:
-            deficits[(lane, project)] = deficits.get((lane, project), 0) + (rounds - 1) * weights[project]
-        for project in self._cycle_from(projects, cursor):
-            cost = self._job_cost(candidates_by_project[project].payload_bytes)
-            key = (lane, project)
-            if deficits[key] < cost:
-                deficits[key] += weights[project]
-            if deficits[key] >= cost:
-                cursors[lane] = project
-                return project, cost, (deficits, cursors)
-            cursors[lane] = self._next(project, projects)
-        return None
+        for key in costs:
+            deficits[key] = deficits.get(key, 0) + (rounds - 1) * quantum(key)
+        for key in [key for key in order if key in costs]:
+            if deficits[key] < costs[key]:
+                deficits[key] += quantum(key)
+            if deficits[key] >= costs[key]:
+                return key
+            cls._to_back(order, key)
+        raise AssertionError("an eligible entry is always served within one round")
 
-    def _advance_after_claim(self, lane, project_key, candidates, claimable) -> None:
-        # Positions advance in the ring of claimable work, so a blocked or
-        # drained successor never sends a cursor back to the first entry.
-        next_rows = candidates.get((lane, project_key))
-        if next_rows and self._project_deficits.get((lane, project_key), 0) >= self._job_cost(
-            next_rows[0].payload_bytes
-        ):
-            self._project_cursors[lane] = project_key
-        else:
-            ring = sorted({project_key, *(p for candidate_lane, p in claimable if candidate_lane == lane)})
-            self._project_cursors[lane] = self._next(project_key, ring)
-        lane_rows = [
-            row for (candidate_lane, _), rows in candidates.items() if candidate_lane == lane for row in rows
-        ]
-        lane_next_cost = min((self._job_cost(row.payload_bytes) for row in lane_rows), default=None)
-        if lane_next_cost is not None and self._lane_deficits.get(lane, 0) >= lane_next_cost:
-            self._lane_cursor = lane
-        else:
-            self._advance_lane(lane, _LANES)
+    @staticmethod
+    def _to_back(order, key) -> None:
+        order.remove(key)
+        order.append(key)
 
-    def _update_metrics(self, snapshot, now, eligible_projects) -> None:
-        active_ids = set(snapshot.reclaimable_operation_ids)
-        active = [
-            receipt
-            for receipt in snapshot.receipts
-            if receipt.state == "leased" and receipt.operation_id not in active_ids
-        ]
+    def _charge(self, lane, project_key, receipt, claimable) -> None:
+        """Charge the claim and send each level to the back once its credit is used."""
+        cost = self._job_cost(receipt.payload_bytes)
+        partition = (lane, project_key)
+        self._lane_deficits[lane] -= cost
+        self._project_deficits[partition] -= cost
+        heads = {}
+        for (candidate_lane, project), rows in claimable.items():
+            if candidate_lane != lane:
+                continue
+            head = next((row for row in rows if row.operation_id != receipt.operation_id), None)
+            if head is not None:
+                heads[project] = self._job_cost(head.payload_bytes)
+        if project_key not in heads or self._project_deficits[partition] < heads[project_key]:
+            self._to_back(self._project_orders[lane], project_key)
+        if not heads or self._lane_deficits[lane] < min(heads.values()):
+            self._to_back(self._lane_order, lane)
+
+    def _update_metrics(self, snapshot, now) -> None:
         self._ready = sum(receipt.state == "ready" for receipt in snapshot.receipts)
         self._retry_wait = sum(receipt.state == "retry_wait" for receipt in snapshot.receipts)
         self._leased = sum(receipt.state == "leased" for receipt in snapshot.receipts)
@@ -447,47 +407,33 @@ class BackgroundSchedulerV1:
         self._pending_bytes = snapshot.pending_bytes
         self._item_high_water = max(self._item_high_water, snapshot.pending_items)
         self._byte_high_water = max(self._byte_high_water, snapshot.pending_bytes)
-        self._concurrency_high_water = max(self._concurrency_high_water, len(active))
-
-        active_projects = {receipt.canonical_project_key for receipt in snapshot.receipts}
-        self._project_starts = Counter(
-            {project: count for project, count in self._project_starts.items() if project in active_projects}
+        self._concurrency_high_water = max(
+            self._concurrency_high_water, len(self._active_leases(snapshot))
         )
-        for project in active_projects:
-            if project not in self._eligible_since:
-                self._eligible_since[project] = now
-        for project in tuple(self._eligible_since):
-            if project not in eligible_projects:
-                self._eligible_since.pop(project, None)
-                self._starved_projects.discard(project)
-        for project in eligible_projects:
-            since = self._eligible_since.setdefault(project, now)
+
+        known = {receipt.canonical_project_key for receipt in snapshot.receipts}
+        self._project_starts = Counter(
+            {project: count for project, count in self._project_starts.items() if project in known}
+        )
+        waiting = self._uncapped_partitions(self._claimable_partitions(snapshot, now), snapshot)
+        self._observe_waits({project for _, project in waiting}, now)
+
+    def _observe_waits(self, waiting, now) -> None:
+        """Keep one window per waiting project and count it once at five seconds."""
+        self._eligible_since = {project: self._eligible_since.get(project, now) for project in waiting}
+        self._starved_projects &= waiting
+        for project, since in self._eligible_since.items():
             if now - since >= timedelta(seconds=5) and project not in self._starved_projects:
                 self._starved_projects.add(project)
                 self._starvation_windows_ge_5s += 1
 
-    @staticmethod
-    def _next(value, values):
-        return values[(values.index(value) + 1) % len(values)]
-
-    @staticmethod
-    def _cycle_from(values, first):
-        """Rotate sorted values to start at ``first``, or at its successor when absent."""
-        if not values:
-            return ()
-        index = 0 if first is None else bisect_left(values, first) % len(values)
-        return tuple(values[index:]) + tuple(values[:index])
-
-    def _advance_lane(self, lane, lanes):
-        self._lane_cursor = self._next(lane, lanes)
-
     def _scheduler_state(self):
         return (
             dict(self._lane_deficits),
-            self._lane_cursor,
+            list(self._lane_order),
             dict(self._project_deficits),
-            dict(self._project_cursors),
+            {lane: list(order) for lane, order in self._project_orders.items()},
         )
 
     def _restore_scheduler_state(self, state) -> None:
-        self._lane_deficits, self._lane_cursor, self._project_deficits, self._project_cursors = state
+        self._lane_deficits, self._lane_order, self._project_deficits, self._project_orders = state

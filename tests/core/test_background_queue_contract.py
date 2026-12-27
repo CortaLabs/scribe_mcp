@@ -11,6 +11,7 @@ import importlib
 import importlib.util
 import inspect
 import json
+import random
 from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
@@ -253,6 +254,69 @@ def assert_emission(events, kind, outcome, values, *, durations=None):
     assert [event.duration_ms for event in actual] == (durations if durations is not None else [None] * len(values))
     assert_queue_events(actual)
     return actual
+
+
+class QueueDouble:
+    """In-memory recover/claim facade; the turn oracle reads these same rows."""
+
+    def __init__(self, clock):
+        self.clock, self.rows, self.admitted = clock, {}, 0
+
+    def add(self, lane, project, *, size=64):
+        self.admitted += 1
+        key = f"{self.admitted:06d}"
+        self.rows[key] = SimpleNamespace(operation_id=key, lane=lane, canonical_project_key=project,
+            state="ready", payload_bytes=size, created_at=now(self.clock), next_attempt_at=None,
+            lease_until=None)
+
+    def live(self, at):
+        return [row for row in self.rows.values() if row.state == "leased" and row.lease_until > at]
+
+    def claimable(self, at):
+        return [row for row in self.rows.values() if row.state == "ready"
+                or (row.state == "retry_wait" and row.next_attempt_at <= at)
+                or (row.state == "leased" and row.lease_until <= at)]
+
+    async def recover(self, at):
+        return SimpleNamespace(
+            receipts=tuple(SimpleNamespace(**vars(row)) for row in self.rows.values()),
+            reclaimable_operation_ids=tuple(row.operation_id for row in self.rows.values()
+                if row.state == "leased" and row.lease_until <= at),
+            pending_items=len(self.rows),
+            pending_bytes=sum(row.payload_bytes for row in self.rows.values()))
+
+    async def claim(self, partition, worker_id, lease_ms):
+        at = now(self.clock)
+        for row in self.claimable(at):
+            if (row.lane, row.canonical_project_key) == (partition.lane, partition.canonical_project_key):
+                row.state, row.lease_until = "leased", at + timedelta(milliseconds=lease_ms)
+                return SimpleNamespace(**vars(row))
+        return None
+
+
+def legal_partitions(double, config, at):
+    """Partitions that may take a slot now, derived from store truth only."""
+    live = double.live(at)
+    busy = Counter(row.canonical_project_key for row in live)
+    lanes = Counter(row.lane for row in live)
+    waiting = {(row.lane, row.canonical_project_key) for row in double.claimable(at)
+               if busy[row.canonical_project_key] < config.max_project_concurrency}
+    if len(live) >= config.global_concurrency:
+        return set()
+    shared = config.global_concurrency - config.control_reserved_slots
+    durable_waiting = any(lane == "durable" for lane, _ in waiting)
+    legal = set()
+    for lane, project in waiting:
+        if lane == "control":
+            free_after = config.global_concurrency - len(live) - 1
+            if durable_waiting and free_after < config.durable_reserved_slots - lanes["durable"]:
+                continue
+        elif lanes["durable"] + lanes["heavy"] >= shared:
+            continue
+        elif lane == "heavy" and lanes["heavy"] >= max(0, shared - config.durable_reserved_slots):
+            continue
+        legal.add((lane, project))
+    return legal
 
 
 class TestSBRScheduler:
@@ -582,13 +646,10 @@ class TestSBRScheduler:
                 leased = [row for row in snapshot.receipts if row.state == "leased"]
                 by_lane = Counter(row.lane for row in leased)
                 by_project = Counter(row.canonical_project_key for row in leased)
-                control_pending = any(
-                    row.state == "ready" and row.lane == "control" for row in snapshot.receipts
-                )
                 durable_pending = any(
                     row.state == "ready" and row.lane == "durable" for row in snapshot.receipts
                 )
-                control_reserve = max(0, 1 - by_lane["control"]) if control_pending else 0
+                control_reserve = max(0, 1 - by_lane["control"])
                 durable_reserve = max(0, 1 - by_lane["durable"]) if durable_pending else 0
 
                 assert len(leased) <= 4
@@ -776,6 +837,212 @@ class TestSBRScheduler:
             with pytest.raises(error):
                 await scheduling.claim_next("turn", lease_ms=1000)
             assert scheduling._scheduler_state() == before
+
+    @pytest.mark.asyncio
+    async def test_control_traffic_does_not_take_the_heavy_lane_turn(self, tmp_path):
+        async with queue_world(tmp_path, concurrency=2) as (clock, backend, store, scheduling, bound):
+            module = scheduler_contract()
+            scheduling = module.BackgroundSchedulerV1(store,
+                module.BackgroundSchedulerConfigV1(2, 1, 1, 0), clock=lambda: now(clock))
+            for n in range(12):
+                await ready(store, intent(clock, "c", n, lane="control"), bound)
+                await ready(store, intent(clock, "d", n, lane="durable"), bound)
+            for n in range(3):
+                await ready(store, intent(clock, "h", n), bound)
+            held, served = [], Counter()
+
+            async def claim():
+                row = await scheduling.claim_next("turn", lease_ms=600000)
+                if row is not None:
+                    held.append(row)
+                    served[row.lane] += 1
+                return row
+
+            while await claim() is not None:
+                pass
+            for _ in range(10):
+                for lane in ("control", "durable"):
+                    row = next((r for r in held if r.lane == lane), None)
+                    if row is not None:
+                        held.remove(row)
+                        await finish(store, row)
+                    await claim()
+            assert served["heavy"] >= 1, served
+
+    @pytest.mark.asyncio
+    async def test_default_config_starts_the_heavy_jobs_under_steady_traffic(self, tmp_path):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            for n in range(30):
+                await ready(store, intent(clock, "c", n, lane="control"), bound)
+            for project in ("d0", "d1", "d2"):
+                for n in range(12):
+                    await ready(store, intent(clock, project, n, lane="durable"), bound)
+            for n in range(3):
+                await ready(store, intent(clock, "h", n), bound)
+            held, served = [], Counter()
+
+            async def fill():
+                while (row := await scheduling.claim_next("turn", lease_ms=600000)) is not None:
+                    held.append(row)
+                    served[row.lane] += 1
+
+            async def complete(lane):
+                row = next((r for r in held if r.lane == lane), None)
+                if row is not None:
+                    held.remove(row)
+                    await finish(store, row)
+                await fill()
+
+            await fill()
+            await complete("control")
+            await complete("heavy")
+            for _ in range(6):
+                await complete("control")
+                await complete("durable")
+            assert served["heavy"] == 2, served
+            # One heavy project at cap one: the third job needs the second to end.
+            await complete("heavy")
+            for _ in range(6):
+                await complete("control")
+                await complete("durable")
+            assert served["heavy"] == 3, served
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shape,options", [
+        ((2, 1, 1, 0), {}), ((3, 1, 1, 1), {}), ((4, 1, 1, 1), {}), ((5, 2, 1, 2), {}),
+        ((4, 1, 1, 1), {"control_quantum": 3, "project_weights": (("b", 2), ("d", 3))})])
+    async def test_random_orders_keep_turns_reserves_caps_and_gauges(self, shape, options):
+        module = scheduler_contract()
+        config = module.BackgroundSchedulerConfigV1(*shape, **options)
+        projects = {"control": ("a", "b"), "durable": ("b", "c", "d"), "heavy": ("d", "e", "f")}
+        weights = dict(config.project_weights)
+        quanta = {lane: getattr(config, f"{lane}_quantum") for lane in projects}
+        for seed in range(SEED, SEED + 6):
+            rng, clock, saturated = random.Random(seed), ManualClock(), seed % 2 == 0
+            double = QueueDouble(clock)
+            scheduling = module.BackgroundSchedulerV1(double, config, clock=lambda: now(clock))
+            passed, high = Counter(), [0, 0, 0]
+            for step in range(300):
+                where = f"seed={seed} shape={shape} options={options} step={step}"
+                held = double.live(now(clock))
+                action = rng.random()
+                if held and (saturated or action < 0.45):
+                    del double.rows[rng.choice(held).operation_id]
+                elif held and action < 0.55:
+                    row = rng.choice(held)
+                    row.state = "retry_wait"
+                    row.next_attempt_at = now(clock) + timedelta(milliseconds=rng.randrange(2000))
+                elif action < 0.65:
+                    waiting = [row for row in double.rows.values() if row.state != "leased"]
+                    if waiting:
+                        del double.rows[rng.choice(waiting).operation_id]
+                elif action < 0.75:
+                    clock.advance(rng.choice((100, 500, 1500, 70000)))
+                for lane, names in projects.items():
+                    for name in names:
+                        queued = sum(row.state == "ready" and (row.lane, row.canonical_project_key)
+                                     == (lane, name) for row in double.rows.values())
+                        if (queued < 2) if saturated else (queued < 4 and rng.random() < 0.08):
+                            double.add(lane, name)
+                for _ in range(rng.choice((1, 1, 8))):
+                    at = now(clock)
+                    legal = legal_partitions(double, config, at)
+                    present = {(row.lane, row.canonical_project_key) for row in double.claimable(at)}
+                    for key in tuple(passed):
+                        if not any(key in ((lane, name), lane) for lane, name in present):
+                            del passed[key]
+                    row = await scheduling.claim_next("property", lease_ms=60000)
+                    assert (row is None) == (not legal), (where, row, legal)
+                    live, rows = double.live(at), list(double.rows.values())
+                    pending = sum(value.payload_bytes for value in rows)
+                    high = [max(high[0], len(rows)), max(high[1], pending), max(high[2], len(live))]
+                    metrics = scheduling.metrics_snapshot()
+                    assert (metrics.ready, metrics.retry_wait, metrics.leased, metrics.pending_items,
+                            metrics.pending_bytes) == (
+                        sum(value.state == "ready" for value in rows),
+                        sum(value.state == "retry_wait" for value in rows),
+                        sum(value.state == "leased" for value in rows), len(rows), pending), where
+                    assert [metrics.item_high_water, metrics.byte_high_water,
+                            metrics.concurrency_high_water] == high, where
+                    if row is None:
+                        break
+                    served = (row.lane, row.canonical_project_key)
+                    assert served in legal, (where, served, legal)
+                    lanes = Counter(value.lane for value in live)
+                    assert len(live) <= config.global_concurrency, where
+                    assert max(Counter(value.canonical_project_key for value in live).values()) <= (
+                        config.max_project_concurrency), where
+                    shared = config.global_concurrency - config.control_reserved_slots
+                    assert lanes["durable"] + lanes["heavy"] <= shared, where
+                    assert lanes["heavy"] <= max(0, shared - config.durable_reserved_slots), where
+                    passed[row.lane] = passed[served] = 0
+                    for lane in {lane for lane, _ in legal} - {row.lane}:
+                        passed[lane] += 1
+                        assert passed[lane] <= sum(quanta.values()) - quanta[lane], (where, lane)
+                    for lane, name in legal - {served}:
+                        if lane == row.lane:
+                            passed[(lane, name)] += 1
+                            others = sum(weights.get(other, 1) for other in projects[lane] if other != name)
+                            assert passed[(lane, name)] <= others, (where, lane, name)
+
+    @pytest.mark.asyncio
+    async def test_control_leaves_the_durable_reserve_only_while_durable_waits(self, tmp_path):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            module = scheduler_contract()
+            scheduling = module.BackgroundSchedulerV1(store,
+                module.BackgroundSchedulerConfigV1(4, 1, 1, 1, control_quantum=8), clock=lambda: now(clock))
+
+            async def fill():
+                rows = [await scheduling.claim_next(f"fill-{n}", lease_ms=600000) for n in range(4)]
+                return [row for row in rows if row is not None]
+
+            for n in range(4):
+                await ready(store, intent(clock, f"c{n}", 0, lane="control"), bound)
+            await ready(store, intent(clock, "d", 0, lane="durable"), bound)
+            rows = await fill()
+            assert Counter(row.lane for row in rows) == {"control": 3, "durable": 1}
+            for row in rows:
+                await finish(store, row)
+            for n in range(4):
+                await ready(store, intent(clock, f"e{n}", 0, lane="control"), bound)
+            assert [row.lane for row in await fill()] == ["control"] * 4
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("waits,expected", [((4999,), 0), ((5000,), 1), ((5000, 15000), 1)])
+    async def test_a_wait_that_ends_in_service_is_counted_once(self, tmp_path, waits, expected):
+        async with queue_world(tmp_path, concurrency=3) as (clock, backend, store, scheduling, bound):
+            for project in ("A", "B"):
+                await ready(store, intent(clock, project, 0), bound)
+            holder = await scheduling.claim_next("holder", lease_ms=600000)
+            for index, wait in enumerate(waits):
+                clock.advance(wait)
+                if index < len(waits) - 1:
+                    assert await scheduling.claim_next("blocked", lease_ms=600000) is None
+            await finish(store, holder)
+            assert (await scheduling.claim_next("turn", lease_ms=600000)).canonical_project_key == "B"
+            assert scheduling.metrics_snapshot().starvation_windows_ge_5s == expected
+
+    @pytest.mark.asyncio
+    async def test_cancelled_large_job_leaves_no_credit_for_a_unit_burst(self, tmp_path):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            models = required("scribe_mcp.background.models", "BackgroundTransitionOutcomeV1")
+            big = await ready(store, intent(clock, "A", 0, size=6 * 65536), bound)
+            clock.advance(1)
+            for n in range(1, 10):
+                await ready(store, intent(clock, "A", n), bound)
+            for n in range(20):
+                await ready(store, intent(clock, "B", n), bound)
+            order = []
+            for turn in range(12):
+                if turn == 4:
+                    current = await store.get(big.operation_id)
+                    assert current.state == "ready"
+                    await store.transition(current.operation_id, current.state_version,
+                        current.fencing_token, models.BackgroundTransitionOutcomeV1("cancelled"))
+                row = await scheduling.claim_next("turn", lease_ms=600000)
+                order.append(row.canonical_project_key)
+                await finish(store, row)
+            assert "AA" not in "".join(order), order
 
 
 class TestSBRWorker:
