@@ -33,17 +33,23 @@ def test_repo_discovery():
             discovered = RepoDiscovery.find_repo_root(repo_path)
             assert discovered == repo_path, f"Expected {repo_path}, got {discovered}"
 
-            council_repo = temp_path / "council-repo"
-            council_marker = council_repo / ".council" / "council.yaml"
-            nested_path = council_repo / "nested" / "child"
-            council_marker.parent.mkdir(parents=True)
-            council_marker.write_text("council: test\n", encoding="utf-8")
+            scribe_repo = temp_path / "scribe-repo"
+            scribe_config = scribe_repo / ".scribe" / "scribe.yaml"
+            nested_path = scribe_repo / "nested" / "child"
+            scribe_config.parent.mkdir(parents=True)
+            scribe_config.write_text("repo_slug: test\n", encoding="utf-8")
             nested_path.mkdir(parents=True)
 
-            assert RepoDiscovery.find_repo_root(council_repo) == council_repo
-            assert RepoDiscovery.find_repo_root(nested_path) == council_repo
+            assert RepoDiscovery.find_repo_root(scribe_repo) == scribe_repo
+            assert RepoDiscovery.find_repo_root(nested_path) == scribe_repo
 
             refusal_cases = {
+                "exact-council-marker": lambda root: (
+                    (root / ".council").mkdir(parents=True),
+                    (root / ".council" / "council.yaml").write_text(
+                        "council: private\n", encoding="utf-8"
+                    ),
+                ),
                 "bare-council-dir": lambda root: (root / ".council").mkdir(parents=True),
                 "misplaced-council-yaml": lambda root: (root / "council.yaml").write_text(
                     "council: misplaced\n",

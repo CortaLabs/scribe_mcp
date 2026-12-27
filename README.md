@@ -45,7 +45,9 @@ Scribe turns that into a tighter loop:
 
 ## Current release highlights
 
-Development candidate: `scribe-mcp 3.3.85` · Updated: `2026-12-27`
+Development candidate: `scribe-mcp 3.3.86` · Updated: `2026-12-27`
+
+Repository discovery uses only public markers such as `.git` and `.scribe`; private workspace files no longer select a repository root.
 
 Document quality checks now recognize the default text of the shipped research template, so an unfilled research document is reported as not ready.
 

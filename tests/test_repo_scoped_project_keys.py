@@ -7,11 +7,129 @@ from pathlib import Path
 
 from test_get_project_integration import verified_reader_context
 from scribe_mcp import server
+from scribe_mcp.config.repo_config import RepoDiscovery
 from scribe_mcp.shared.execution_context import RouterContextManager
 from scribe_mcp.state.manager import StateManager
 from scribe_mcp.storage.models import compute_project_key, compute_repo_id, normalize_repo_root
 from scribe_mcp.storage.sqlite import SQLiteStorage
 from scribe_mcp.storage.sqlite import projects as project_ops
+
+
+@pytest.mark.core
+@pytest.mark.startup
+@pytest.mark.regression
+@pytest.mark.usefixtures("test_agent")
+def test_public_root_discovery_private_marker_cannot_override_git_root(tmp_path: Path) -> None:
+    repo_root = tmp_path / "git-repo"
+    (repo_root / ".git").mkdir(parents=True)
+    private_root = repo_root / "nested"
+    marker = private_root / ".council" / "council.yaml"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("council: private-workspace\n", encoding="utf-8")
+    child = private_root / "child"
+    child.mkdir()
+
+    assert {
+        start: RepoDiscovery.find_repo_root(start)
+        for start in (repo_root, private_root, child)
+    } == {start: repo_root for start in (repo_root, private_root, child)}
+
+
+@pytest.mark.core
+@pytest.mark.startup
+@pytest.mark.regression
+@pytest.mark.usefixtures("test_agent")
+def test_public_root_discovery_private_marker_alone_is_not_repository(tmp_path: Path) -> None:
+    private_root = tmp_path / "private-only"
+    marker = private_root / ".council" / "council.yaml"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("council: private-workspace\n", encoding="utf-8")
+    child = private_root / "nested" / "child"
+    child.mkdir(parents=True)
+
+    assert {
+        start: RepoDiscovery.find_repo_root(start)
+        for start in (private_root, child)
+    } == {private_root: None, child: None}
+
+
+@pytest.mark.core
+@pytest.mark.startup
+@pytest.mark.regression
+@pytest.mark.usefixtures("test_agent")
+@pytest.mark.parametrize("nested", [False, True], ids=["root", "nested-child"])
+@pytest.mark.parametrize(
+    ("marker_name", "marker_contents"),
+    [
+        pytest.param(".git", None, id="git-directory"),
+        pytest.param(".git", "gitdir: /disposable/worktree\n", id="git-worktree-file"),
+        pytest.param(".scribe", None, id="scribe-directory"),
+        pytest.param("pyproject.toml", "[project]\nname = 'example'\n", id="python-project"),
+        pytest.param("package.json", '{"name": "example"}\n', id="node-project"),
+        pytest.param("Cargo.toml", '[package]\nname = "example"\n', id="rust-project"),
+        pytest.param("go.mod", "module example.test/project\n", id="go-project"),
+    ],
+)
+def test_public_root_discovery_generic_markers_remain_supported(
+    tmp_path: Path, marker_name: str, marker_contents: str | None, nested: bool
+) -> None:
+    repo_root = tmp_path / "generic-repo"
+    repo_root.mkdir()
+    marker = repo_root / marker_name
+    if marker_contents is None:
+        marker.mkdir()
+    else:
+        marker.write_text(marker_contents, encoding="utf-8")
+    start = repo_root
+    if nested:
+        start = repo_root / "nested" / "child"
+        start.mkdir(parents=True)
+
+    assert RepoDiscovery.find_repo_root(start) == repo_root
+
+
+@pytest.mark.core
+@pytest.mark.startup
+@pytest.mark.regression
+@pytest.mark.usefixtures("test_agent")
+def test_public_root_discovery_preserves_nested_actual_git_repository(tmp_path: Path) -> None:
+    outer = tmp_path / "outer"
+    nested = outer / "nested"
+    (outer / ".git").mkdir(parents=True)
+    (nested / ".git").mkdir(parents=True)
+    child = nested / "child"
+    child.mkdir()
+
+    assert RepoDiscovery.find_repo_root(child) == nested
+    assert RepoDiscovery.find_repo_root(nested) == nested
+    assert RepoDiscovery.find_repo_root(outer) == outer
+
+
+@pytest.mark.core
+@pytest.mark.startup
+@pytest.mark.regression
+@pytest.mark.usefixtures("test_agent")
+def test_public_root_discovery_symlink_and_private_marker_confer_no_enrollment(tmp_path: Path) -> None:
+    from scribe_mcp.shared.repo_authority import RepoAuthoritySnapshot, project_root_is_first_party
+
+    local = tmp_path / "local"
+    foreign = tmp_path / "foreign"
+    (local / ".git").mkdir(parents=True)
+    (foreign / ".git").mkdir(parents=True)
+    marker = foreign / ".council" / "council.yaml"
+    marker.parent.mkdir()
+    marker.write_text("council: private\n", encoding="utf-8")
+    link = local / "escape"
+    link.symlink_to(foreign, target_is_directory=True)
+    discovered = RepoDiscovery.find_repo_root(link)
+    assert discovered == foreign
+    snapshot = RepoAuthoritySnapshot(
+        verified_binding_root=str(local), verified_request_root=None,
+        enrolled_first_party_roots=(), authoritative_session_key="local-session",
+    )
+
+    assert project_root_is_first_party(project_root=str(local), snapshot=snapshot)[0] is True
+    assert project_root_is_first_party(project_root=str(discovered), snapshot=snapshot)[0] is False
 
 
 def test_sqlite_migration_backfills_repo_identity_for_legacy_rows(tmp_path: Path) -> None:

@@ -1,9 +1,11 @@
 # Release Surface
 
 Updated: **2026-12-27**
-Applies to: **v3.3.85 development candidate; default projection, integration and fleet acceptance pending**
+Applies to: **v3.3.86 development candidate; default projection, integration and fleet acceptance pending**
 
 ## Development candidate
+
+The 3.3.86 checkpoint removes private workspace markers from repository discovery. Such a file alone no longer makes a folder a repository, and it can no longer override an enclosing Git root. Public markers and authorization rules are unchanged. A folder that has only a private marker now resolves to the nearest marked parent folder, as any unmarked folder does, and a configured root that has only a private marker is ignored. Behavioral and security reviews passed; package and live verification remain pending.
 
 The 3.3.85 checkpoint integrates the reviewed 2.15.41 research-scaffold repair. Quality analysis recognizes the shipped research template's bracket defaults and instruction lines through the existing SCF rules, so an unfilled research document is blocked while populated research, dates, links and code examples remain valid. No parser, cache or public API was added. Package and live verification remain pending.
 
