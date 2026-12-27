@@ -12,10 +12,12 @@ import asyncio
 import os
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
 import pytest
 
+from scribe_mcp.scripts import bootstrap_postgres as bootstrap_script
 from scribe_mcp.storage.postgres import schema as schema_mod
 
 
@@ -249,5 +251,167 @@ def test_binding_writer_keeps_classifier_during_bootstrap(migrated_binding: bool
                     )
                 finally:
                     await bootstrap.close()
+
+    asyncio.run(run())
+
+
+# --- pg_trgm lands in public --------------------------------------------------
+#
+# The server connects with search_path = <schema>, public, so an unqualified
+# CREATE EXTENSION put pg_trgm inside the first Scribe schema: the next schema
+# could not resolve gin_trgm_ops and dropping the first one removed the extension.
+
+_TRGM_SCHEMA_SQL = (
+    "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n "
+    "ON n.oid = e.extnamespace WHERE e.extname = 'pg_trgm'"
+)
+
+
+def _with_database(dsn: str, db_name: str) -> str:
+    parts = urlsplit(dsn)
+    return urlunsplit((parts.scheme, parts.netloc, f"/{db_name}", parts.query, parts.fragment))
+
+
+async def _execute_once(dsn: str, sql: str) -> None:
+    conn = await asyncpg.connect(dsn)
+    try:
+        await conn.execute(sql)
+    finally:
+        await conn.close()
+
+
+async def _trgm_schema(dsn: str) -> str | None:
+    conn = await asyncpg.connect(dsn)
+    try:
+        return await conn.fetchval(_TRGM_SCHEMA_SQL)
+    finally:
+        await conn.close()
+
+
+async def _start_server_schema(dsn: str, schema_name: str) -> None:
+    """Bootstrap one schema over the connection shape the server uses."""
+    conn = await asyncpg.connect(
+        dsn, server_settings={"search_path": f"{schema_name},public"}
+    )
+    try:
+        await schema_mod.ensure_schema_on_connection(conn=conn, schema_name=schema_name)
+    finally:
+        await conn.close()
+
+
+@pytest.fixture
+def fresh_database():
+    """A database without pg_trgm, dropped afterwards. Never a shared DB."""
+    base_dsn = os.getenv("SCRIBE_TEST_POSTGRES_URL")
+    if not base_dsn:
+        pytest.skip("Set SCRIBE_TEST_POSTGRES_URL to run the fresh-database bootstrap")
+    admin_dsn = os.getenv(
+        "SCRIBE_TEST_POSTGRES_ADMIN_URL", _with_database(base_dsn, "postgres")
+    )
+    db_name = f"scribe_trgm_{uuid.uuid4().hex[:10]}"
+    try:
+        asyncio.run(
+            _execute_once(admin_dsn, f'CREATE DATABASE "{db_name}" TEMPLATE template0;')
+        )
+    except asyncpg.InsufficientPrivilegeError:
+        pytest.skip("The fresh-database bootstrap needs CREATEDB")
+    try:
+        dsn = _with_database(base_dsn, db_name)
+        assert asyncio.run(_trgm_schema(dsn)) is None
+        yield dsn
+    finally:
+        asyncio.run(
+            _execute_once(admin_dsn, f'DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE);')
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_second_schema_bootstraps_and_pg_trgm_outlives_the_first(fresh_database: str) -> None:
+    async def run() -> None:
+        await _start_server_schema(fresh_database, "scribe_first")
+        await _start_server_schema(fresh_database, "scribe_second")
+        assert await _trgm_schema(fresh_database) == "public"
+        await _execute_once(fresh_database, "DROP SCHEMA scribe_first CASCADE;")
+        assert await _trgm_schema(fresh_database) == "public"
+        await _start_server_schema(fresh_database, "scribe_second")
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_two_schemas_starting_together_on_a_fresh_database(fresh_database: str) -> None:
+    async def run() -> None:
+        results = await asyncio.gather(
+            _start_server_schema(fresh_database, "scribe_first"),
+            _start_server_schema(fresh_database, "scribe_second"),
+            return_exceptions=True,
+        )
+        assert [r for r in results if isinstance(r, BaseException)] == []
+        assert await _trgm_schema(fresh_database) == "public"
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_database_that_already_has_pg_trgm_is_left_as_it_is(
+    fresh_database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        # The shape the old code left behind: the extension inside a Scribe schema.
+        await _execute_once(fresh_database, "CREATE SCHEMA scribe_legacy;")
+        await _execute_once(
+            fresh_database, "CREATE EXTENSION pg_trgm WITH SCHEMA scribe_legacy;"
+        )
+        await _start_server_schema(fresh_database, "scribe_legacy")
+        await _run_bootstrap_script(fresh_database, "scribe_legacy", tmp_path, monkeypatch)
+        assert await _trgm_schema(fresh_database) == "scribe_legacy"
+
+    asyncio.run(run())
+
+
+async def _run_bootstrap_script(
+    dsn: str, schema_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run the operator script's schema step against the disposable database."""
+    probe = await asyncpg.connect(dsn)
+    try:
+        role = await probe.fetchval("SELECT current_user")
+        database = await probe.fetchval("SELECT current_database()")
+    finally:
+        await probe.close()
+    cfg = bootstrap_script.BootstrapConfig(
+        superuser_user=role, superuser_password="", superuser_host="", superuser_port=5432,
+        superuser_db=database, admin_user=role, admin_password="", admin_host="",
+        admin_port=5432, admin_db=database, app_user=role, app_password="", app_host="",
+        app_port=5432, app_db=database, schema_name=schema_name,
+        env_path=tmp_path / ".env", overwrite_env=False, persist_superuser_env=False,
+        dry_run=False,
+    )
+    with monkeypatch.context() as patched:
+        patched.setattr(bootstrap_script, "_build_dsn", lambda **_kwargs: dsn)
+        await bootstrap_script._ensure_schema_and_privileges(cfg)
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_bootstrap_script_names_public_for_pg_trgm(
+    fresh_database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        # A schema named after the role comes first on the default search_path.
+        probe = await asyncpg.connect(fresh_database)
+        try:
+            await probe.execute("CREATE SCHEMA AUTHORIZATION CURRENT_USER;")
+        finally:
+            await probe.close()
+        await _run_bootstrap_script(fresh_database, "scribe", tmp_path, monkeypatch)
+        assert await _trgm_schema(fresh_database) == "public"
 
     asyncio.run(run())

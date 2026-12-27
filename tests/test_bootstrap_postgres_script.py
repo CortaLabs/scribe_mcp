@@ -230,7 +230,9 @@ def test_ensure_schema_and_privileges_enables_pg_trgm_only(
     asyncio.run(bootstrap_module._ensure_schema_and_privileges(cfg))
 
     queries = [query for query, _args in conn.queries]
-    assert queries[0] == "CREATE EXTENSION IF NOT EXISTS pg_trgm;"
+    assert queries[1] == "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;"
+    assert "pg_advisory_lock" in queries[0]
+    assert "pg_advisory_unlock" in queries[2]
     assert any(query == 'CREATE SCHEMA IF NOT EXISTS "scribe";' for query in queries)
     assert all("vector" not in query.lower() for query in queries)
 
@@ -260,7 +262,7 @@ def test_ensure_schema_applies_pg_trgm_without_vector(tmp_path: Path) -> None:
 
     queries = [query for query, _args in conn.queries]
     assert result is True
-    assert "CREATE EXTENSION IF NOT EXISTS pg_trgm;" in queries
+    assert "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;" in queries
     assert any(query == 'SET search_path TO "scribe", public;' for query in queries)
     assert any("CREATE TABLE IF NOT EXISTS example (id INTEGER)" in query for query in queries)
     assert all("vector" not in query.lower() for query in queries)
