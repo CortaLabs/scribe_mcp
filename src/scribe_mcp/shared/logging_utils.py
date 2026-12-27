@@ -6,6 +6,7 @@ response-building logic that previously lived in multiple tool modules.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -18,6 +19,11 @@ from collections.abc import Mapping
 from scribe_mcp import reminders
 from scribe_mcp.shared.session_utils import get_canonical_session_key
 from scribe_mcp.utils.slug import normalize_project_input
+from scribe_mcp.shared.execution_context import (
+    ProjectTargetV1,
+    ResolvedProjectTargetV1,
+    ResolvedRequestContextV1,
+)
 
 META_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_.:-]+$")
 
@@ -83,9 +89,178 @@ class LoggingContext:
 class ProjectResolutionError(RuntimeError):
     """Raised when a project is required but cannot be resolved."""
 
-    def __init__(self, message: str, recent_projects: Optional[Sequence[str]] = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        recent_projects: Optional[Sequence[str]] = None,
+        *,
+        error_code: str = "SCRIBE_PROJECT_NOT_FOUND",
+        target: ProjectTargetV1 | None = None,
+        candidates: Tuple[Dict[str, str], ...] = (),
+        remediation: Optional[str] = None,
+        retryable: bool = False,
+    ) -> None:
         super().__init__(message)
         self.recent_projects = list(recent_projects or [])
+        self.error_code = error_code
+        self.target = target
+        self.candidates = candidates
+        self.remediation = remediation
+        self.retryable = retryable
+
+
+async def resolve_project_target(
+    caller_session_key: str,
+    target: ProjectTargetV1 | None,
+) -> ResolvedProjectTargetV1:
+    """Resolve one caller-authorized registered project without side effects."""
+    if not isinstance(caller_session_key, str) or not caller_session_key:
+        raise ProjectResolutionError(
+            "The caller session is not verified.",
+            error_code="SCRIBE_CALLER_SESSION_UNVERIFIED",
+            target=target,
+            remediation="Use an admitted caller session.",
+        )
+    if target is not None and not isinstance(target, ProjectTargetV1):
+        raise TypeError("target must be ProjectTargetV1 or None")
+
+    try:
+        from scribe_mcp import server as server_module
+        from scribe_mcp.config.settings import settings
+        from scribe_mcp.shared.tool_runtime import _configured_repo_roots
+
+        manager = server_module.state_manager
+        backend = manager._storage_backend
+        binding = await backend.get_session_project(caller_session_key)
+    except Exception as exc:
+        raise ProjectResolutionError(
+            "Project resolution is temporarily unavailable.",
+            error_code="SCRIBE_PROJECT_RESOLUTION_FAILED",
+            target=target,
+            retryable=True,
+        ) from exc
+
+    expected_hash = hashlib.sha256(caller_session_key.encode("utf-8")).hexdigest()
+    if binding is None:
+        raise ProjectResolutionError(
+            "No project binding is registered for this caller.",
+            error_code="SCRIBE_BINDING_MISSING",
+            target=target,
+            remediation="Bind a project to this caller before targeting projects.",
+        )
+    binding_generation = getattr(binding, "binding_generation", None)
+    if (
+        getattr(binding, "caller_session_key_hash", None) != expected_hash
+        or not isinstance(binding_generation, int)
+        or isinstance(binding_generation, bool)
+        or binding_generation <= 0
+    ):
+        raise ProjectResolutionError(
+            "The caller session binding is not verified.",
+            error_code="SCRIBE_CALLER_SESSION_UNVERIFIED",
+            target=target,
+            remediation="Use a current admitted caller session.",
+        )
+
+    def canonical_existing_root(value: Any) -> Optional[str]:
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            resolved = Path(value).expanduser().resolve(strict=True)
+        except FileNotFoundError:
+            return None
+        return str(resolved) if resolved.is_dir() and value == str(resolved) else None
+
+    try:
+        _, configured_roots = _configured_repo_roots(settings)
+        authorized_roots = set(configured_roots)
+        stored_default_root = getattr(binding, "canonical_repo_root", None)
+        default_root = canonical_existing_root(stored_default_root)
+        if target is None and default_root is None:
+            raise ProjectResolutionError(
+                "The caller's registered default project is unavailable.",
+                error_code="SCRIBE_BINDING_MISSING",
+                target=target,
+                remediation="Bind a project with a canonical existing repository root.",
+            )
+        if default_root:
+            authorized_roots.add(default_root)
+
+        selector = target
+        if selector is None:
+            selector = ProjectTargetV1(
+                project_key=getattr(binding, "project_key", None),
+                project=getattr(binding, "project_name", None),
+                repo_root=getattr(binding, "canonical_repo_root", None),
+            )
+        project_data, candidates = await manager.resolve_registered_project(
+            project_key=selector.project_key,
+            project=selector.project,
+            repo_root=selector.repo_root,
+            authorized_roots=frozenset(authorized_roots),
+        )
+    except ProjectResolutionError:
+        raise
+    except Exception as exc:
+        raise ProjectResolutionError(
+            "Project resolution is temporarily unavailable.",
+            error_code="SCRIBE_PROJECT_RESOLUTION_FAILED",
+            target=target,
+            retryable=True,
+        ) from exc
+
+    if project_data is None:
+        if target is None:
+            code = "SCRIBE_BINDING_MISSING"
+            message = "The caller's registered default project is unavailable."
+        elif candidates and (
+            selector.repo_root is not None or selector.project_key is not None
+        ):
+            code = "SCRIBE_PROJECT_ROOT_MISMATCH"
+            message = "The requested project does not match the authorized registered project."
+        elif len(candidates) > 1:
+            code = "SCRIBE_PROJECT_AMBIGUOUS"
+            message = "The requested project name is ambiguous among authorized projects."
+        elif candidates:
+            code = "SCRIBE_PROJECT_ROOT_MISMATCH"
+            message = "The requested project does not match the authorized registered project."
+        else:
+            code = "SCRIBE_PROJECT_NOT_FOUND"
+            message = "No authorized registered project matches the request."
+        raise ProjectResolutionError(
+            message,
+            [candidate["project_name"] for candidate in candidates],
+            error_code=code,
+            target=target,
+            candidates=candidates,
+            remediation="Check the project selector and caller authorization.",
+        )
+
+    project_key = project_data.get("project_key")
+    project_name = project_data.get("name")
+    canonical_root = project_data.get("root")
+    repository_id = project_data.get("repo_id")
+    if not all(isinstance(value, str) and value for value in (
+        project_key, project_name, canonical_root, repository_id
+    )):
+        raise ProjectResolutionError(
+            "The registered project is incomplete.",
+            error_code="SCRIBE_PROJECT_RESOLUTION_FAILED",
+            target=target,
+        )
+    return ResolvedProjectTargetV1(
+        project_key=project_key,
+        project_name=project_name,
+        canonical_repo_root=canonical_root,
+        repository_id=repository_id,
+        resolution_source=(
+            "caller_default" if target is None
+            else "project_key" if target.project_key is not None
+            else "name_and_root" if target.repo_root is not None
+            else "unique_name"
+        ),
+        default_binding_generation=binding_generation,
+    )
 
 
 def build_resolution_metadata(
@@ -130,6 +305,7 @@ async def resolve_logging_context(
     reminder_variables: Optional[Dict[str, Any]] = None,
     operation_status: Optional[str] = None,
     recovery_mode: Optional[str] = None,
+    resolved_request_context: ResolvedRequestContextV1 | None = None,
 ) -> LoggingContext:
     """Resolve the active project and reminders for logging tools.
 
@@ -144,6 +320,70 @@ async def resolve_logging_context(
         recovery_mode: Optional compatibility recovery selector. Ordinary resolution is
             fail-closed; compatibility fallback branches only run when explicitly selected.
     """
+    explicit_requested = bool(explicit_project and str(explicit_project).strip())
+    compatibility_target = (
+        ProjectTargetV1(project=str(explicit_project).strip())
+        if explicit_requested
+        else None
+    )
+    if resolved_request_context is not None:
+        if not isinstance(resolved_request_context, ResolvedRequestContextV1):
+            raise TypeError("resolved_request_context must be ResolvedRequestContextV1 or None")
+        resolved_target = resolved_request_context.resolved_target
+        if (
+            compatibility_target is not None
+            and compatibility_target.project != resolved_target.project_name
+        ):
+            raise ProjectResolutionError(
+                "The explicit project does not match the resolved request target.",
+                error_code="SCRIBE_PROJECT_NOT_FOUND",
+                target=compatibility_target,
+                remediation="Resolve the explicit project for this caller before use.",
+            )
+        project = {
+            "name": resolved_target.project_name,
+            "root": resolved_target.canonical_repo_root,
+            "repo_id": resolved_target.repository_id,
+            "project_key": resolved_target.project_key,
+        }
+        if state_snapshot is None:
+            state_snapshot = await server_module.state_manager.record_tool(tool_name)
+        if resolved_request_context.operating_mode == "sentinel":
+            state_snapshot["_sentinel_dual_write"] = True
+            state_snapshot["_sentinel_target_project"] = resolved_target.project_name
+        context_agent_id = agent_id or resolved_request_context.agent_attribution.agent_id
+        try:
+            try:
+                reminders_payload = await reminders.get_reminders(
+                    project,
+                    tool_name=tool_name,
+                    state=state_snapshot,
+                    agent_id=context_agent_id,
+                    variables=reminder_variables,
+                    operation_status=operation_status,
+                )
+            except TypeError:
+                reminders_payload = await reminders.get_reminders(
+                    project,
+                    tool_name=tool_name,
+                    state=state_snapshot,
+                )
+        except Exception:
+            reminders_payload = []
+        return LoggingContext(
+            tool_name=tool_name,
+            project=project,
+            recent_projects=[resolved_target.project_name],
+            state_snapshot=state_snapshot,
+            reminders=reminders_payload,
+            agent_id=context_agent_id,
+            resolution_source=resolved_target.resolution_source,
+            fallback_used=False,
+            fallback_chain=[],
+            denied_fallback_attempts=[],
+            compatibility_usage={"requested": False, "requested_mode": "none", "applied": False},
+        )
+
     if state_snapshot is None:
         state_snapshot = await server_module.state_manager.record_tool(tool_name)
 
@@ -178,7 +418,6 @@ async def resolve_logging_context(
                 denied_fallback_attempts.append(denied_marker)
             return False
         return selected_recovery_mode in {mode, "compat_all"}
-    explicit_requested = bool(explicit_project and str(explicit_project).strip())
     explicit_not_found = False
     exec_context = None
     if hasattr(server_module, "get_execution_context"):
@@ -423,6 +662,8 @@ async def resolve_logging_context(
                 raise ProjectResolutionError(
                     f"Explicit project override '{explicit_project}' does not match the session-bound active project.",
                     recent_projects,
+                    error_code="SCRIBE_PROJECT_NOT_FOUND",
+                    target=compatibility_target,
                 )
         elif (
             public_release
@@ -436,6 +677,8 @@ async def resolve_logging_context(
                 raise ProjectResolutionError(
                     f"Explicit project override '{explicit_project}' is not authorized for this session.",
                     recent_projects,
+                    error_code="SCRIBE_PROJECT_NOT_FOUND",
+                    target=compatibility_target,
                 )
 
         if record:
@@ -450,6 +693,8 @@ async def resolve_logging_context(
                     raise ProjectResolutionError(
                         f"Explicit project override '{explicit_project}' is not authorized for this session.",
                         recent_projects,
+                        error_code="SCRIBE_PROJECT_NOT_FOUND",
+                        target=compatibility_target,
                     )
             resolution_source = "explicit_project"
             if getattr(record, "docs_json", None):
@@ -497,6 +742,8 @@ async def resolve_logging_context(
             raise ProjectResolutionError(
                 f"Explicit project '{explicit_project}' was not found. Invoke set_project or pass a valid project name.",
                 recent_projects,
+                error_code="SCRIBE_PROJECT_NOT_FOUND",
+                target=compatibility_target,
             )
         return LoggingContext(
             tool_name=tool_name,
@@ -563,6 +810,8 @@ async def resolve_logging_context(
             raise ProjectResolutionError(
                 "Project resolution forbidden in sentinel mode. Provide explicit 'project' parameter to target a specific project.",
                 recent_projects,
+                error_code="SCRIBE_BINDING_MISSING",
+                target=compatibility_target,
             )
         return LoggingContext(
             tool_name=tool_name,
@@ -614,6 +863,8 @@ async def resolve_logging_context(
             raise ProjectResolutionError(
                 "No session-scoped project configured. Invoke set_project for this session.",
                 recent_projects,
+                error_code="SCRIBE_BINDING_MISSING",
+                target=compatibility_target,
             )
         if not project:
             return LoggingContext(
@@ -685,6 +936,8 @@ async def resolve_logging_context(
         raise ProjectResolutionError(
             "No project configured. Invoke set_project before using this tool.",
             recent_projects,
+            error_code="SCRIBE_BINDING_MISSING",
+            target=compatibility_target,
         )
 
     reminders_payload: List[Dict[str, Any]] = []

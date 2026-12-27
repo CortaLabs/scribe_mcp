@@ -148,6 +148,7 @@ class StateManager:
         project_key: str | None = None,
         project: str | None = None,
         repo_root: str | None = None,
+        authorized_roots: frozenset[str] | None = None,
     ) -> tuple[dict[str, Any] | None, tuple[dict[str, str], ...]]:
         """Resolve a persisted project without consulting or mutating runtime state.
 
@@ -173,6 +174,21 @@ class StateManager:
             record for record in records
             if getattr(record, "name", None) and getattr(record, "repo_root", None)
         ]
+        if authorized_roots is not None:
+            authorized_records = []
+            for record in project_records:
+                stored_root = str(record.repo_root)
+                try:
+                    resolved_root = Path(stored_root).expanduser().resolve(strict=True)
+                except FileNotFoundError:
+                    continue
+                if (
+                    resolved_root.is_dir()
+                    and stored_root == str(resolved_root)
+                    and stored_root in authorized_roots
+                ):
+                    authorized_records.append(record)
+            project_records = authorized_records
 
         selected: List[Any]
         if project_key:

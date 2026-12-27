@@ -1,9 +1,11 @@
 # Release Surface
 
 Updated: **2026-12-27**
-Applies to: **v3.3.86 development candidate; default projection, integration and fleet acceptance pending**
+Applies to: **v3.3.87 development candidate; default projection, integration and fleet acceptance pending**
 
 ## Development candidate
+
+The 3.3.87 checkpoint adds the registered-project resolver. It selects a target by project key, then name and root, then unique name, then the session default, and only among roots the caller is authorized for. Missing, ambiguous and mismatched targets are refused without a write. No tool uses the resolver yet, so tool behavior is unchanged. Behavioral, truth, quality and security reviews passed at source level; wiring it into the tools remains open.
 
 The 3.3.86 checkpoint removes private workspace markers from repository discovery. Such a file alone no longer makes a folder a repository, and it can no longer override an enclosing Git root. Public markers and authorization rules are unchanged. A folder that has only a private marker now resolves to the nearest marked parent folder, as any unmarked folder does, and a configured root that has only a private marker is ignored. Behavioral and security reviews passed; package and live verification remain pending.
 
