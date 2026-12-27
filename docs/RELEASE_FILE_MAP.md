@@ -1,9 +1,13 @@
 # Release File Map
 
 Updated: **2026-11-02**
-Coverage: **2.15.40 file-lock ownership maintenance candidate**
+Coverage: **2.15.41 research-scaffold quality maintenance candidate**
 
-The current repair delta stays in the existing file_lock boundary, WAL test module and six metadata surfaces. Ownership is relinquished before intermediate close, with real descriptor-reuse/error protection and coordinated POSIX portalocker/fcntl process exclusion guards. Storage collection includes the guards; prior functions and WAL-through-EOF source remain. Targeted checks pass. No new dependency, protocol, polling or durability change; no final speedup or native Windows claim. Independent delta review, package/publication and live gates remain pending.
+The current delta is confined to recognition in `src/scribe_mcp/doc_management/scaffold_quality.py`, its existing `tests/test_manage_docs_scaffold_quality.py` regression module and six package/runtime/release metadata surfaces. Known unfilled research-template defaults produce existing SCF blockers without changing native scope parsing or valid populated content. Targeted source checks pass; independent review, package verification, live adoption and publication remain pending.
+
+### Retained 2.15.40 evidence
+
+The current repair delta stays in the existing file_lock boundary, WAL test module and six metadata surfaces. Ownership is relinquished before intermediate close, with real descriptor-reuse/error protection and coordinated POSIX portalocker/fcntl process exclusion guards. Storage collection includes the guards; prior functions and WAL-through-EOF source remain. Targeted checks pass. No new dependency, protocol, polling or durability change; no final speedup or native Windows claim. As of 2026-11-02, independent behavioral and quality reviews, the wheel and source builds with metadata checks, and a clean-room install have passed. Publication and supervised live acceptance are tracked separately and are not claimed here.
 
 ### Retained 2.15.39 evidence
 
@@ -46,7 +50,7 @@ The maintenance delta is confined to PostgreSQL identity initialization and its 
 | Path | Classification | Notes |
 | --- | --- | --- |
 | `README.md` | Public contract | Primary public overview. |
-| `pyproject.toml` | Public contract / shipped manifest | Defines candidate `scribe-mcp==2.15.40`, Python `>=3.11`, MCP SDK support `>=2.0.0,<3.0`, and CLI scripts. It carries the 2.11.1 hollow-`append_entry` rejection. The historical SDK migration candidate is `mcp==2.0.0` with `mcp-types==2.0.0` and `httpx2==2.5.0`; the modern wire default is `2026-07-28`. Named legacy compatibility is limited to `mcp==1.26.0`, protocol `2025-11-25`, handshake stdio, and retained `/sse` plus `/messages/`, with no automatic downgrade. |
+| `pyproject.toml` | Public contract / shipped manifest | Defines candidate `scribe-mcp==2.15.41`, Python `>=3.11`, MCP SDK support `>=2.0.0,<3.0`, and CLI scripts. It carries the 2.11.1 hollow-`append_entry` rejection. The historical SDK migration candidate is `mcp==2.0.0` with `mcp-types==2.0.0` and `httpx2==2.5.0`; the modern wire default is `2026-07-28`. Named legacy compatibility is limited to `mcp==1.26.0`, protocol `2025-11-25`, handshake stdio, and retained `/sse` plus `/messages/`, with no automatic downgrade. |
 | `MANIFEST.in` | Public contract / shipped manifest | Controls packaged data. |
 | `LICENSE` | Public contract | License terms. |
 | `docs/COMPATIBILITY_MATRIX.md` | Public contract | Baseline compatibility decision for this wave. |

@@ -1,11 +1,15 @@
 # Release Surface
 
 Updated: **2026-11-02**
-Applies to: **2.15.40 file-lock ownership maintenance candidate**
+Applies to: **2.15.41 research-scaffold quality maintenance candidate**
+
+## 2.15.41 source candidate
+
+Research quality analysis recognizes the shipped template's literal bracket defaults and whole instruction lines through the existing SCF rules. A ready research scaffold now produces blockers; populated research, real dates, links, substantive unchecked work and excluded code examples remain valid. The repair retains native scopes, warning locations, ordering and quality overrides. Targeted source checks pass; independent review, distribution verification, live adoption and publication remain pending. Recognition is limited to known template defaults, with no new parser, cache, API or template-file reads during analysis.
 
 ## 2.15.40 source candidate
 
-Intermediate fallback descriptor ownership is cleared before close, preventing a close-then-raise error from triggering cleanup against a reused descriptor. A real-descriptor regression preserves the original error and unrelated handle. Coordinated POSIX subprocess guards cover both portalocker and fcntl: held-lock timeout without entry, successful acquisition after release, no overlapping critical sections, and a bypass control that must fail the exclusion assertion. Storage collection includes the existing WAL module and all added guards. Targeted checks pass; deadlines, mechanism order, cadence, WAL format and durability remain unchanged. Windows remains simulated. Independent delta review, package, publication and live gates remain pending; the historical rejected polling experiment supplies no final performance claim.
+Intermediate fallback descriptor ownership is cleared before close, preventing a close-then-raise error from triggering cleanup against a reused descriptor. A real-descriptor regression preserves the original error and unrelated handle. Coordinated POSIX subprocess guards cover both portalocker and fcntl: held-lock timeout without entry, successful acquisition after release, no overlapping critical sections, and a bypass control that must fail the exclusion assertion. Storage collection includes the existing WAL module and all added guards. Targeted checks pass; deadlines, mechanism order, cadence, WAL format and durability remain unchanged. Windows remains simulated. As of 2026-11-02, independent behavioral and quality reviews, the wheel and source builds with metadata checks, and a clean-room install have passed. Publication and supervised live acceptance are tracked separately and are not claimed here; the historical rejected polling experiment supplies no final performance claim.
 
 ## 2.15.39 source candidate
 
