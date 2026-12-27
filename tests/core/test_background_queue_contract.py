@@ -932,7 +932,7 @@ class TestSBRScheduler:
         module = scheduler_contract()
         projects = {"control": ("a", "b"), "durable": ("b", "c", "d"), "heavy": ("d", "e", "f", "z")}
         unit = {("control", "a"), ("control", "b"), ("durable", "b"), ("heavy", "e"), ("heavy", "z")}
-        unseen, largest = ("heavy", "z"), 4
+        unseen, wide, largest = ("heavy", "z"), ("heavy", "f"), 4
         for seed in range(SEED, SEED + 6):
             rng, clock, inject = random.Random(seed), ManualClock(), seed % 2 == 0
             quanta = {lane: rng.randint(1, 3) for lane in projects}
@@ -949,7 +949,7 @@ class TestSBRScheduler:
                     return "nothing"
                 if draw < 0.04:
                     return "raise"
-                if inject and draw < 0.10 and key not in unit:
+                if inject and draw < 0.10 and key not in unit and key != wide:
                     # An older, larger job than the one costed is claimed.
                     double.add(*key, units=largest, created_at=EPOCH - timedelta(seconds=1))
                 return None
@@ -990,7 +990,10 @@ class TestSBRScheduler:
                         queued = sum(row.state == "ready" and (row.lane, row.canonical_project_key) == key
                                      for row in double.rows.values())
                         if queued < (1 if key == unseen else 3) and (key == unseen or rng.random() < 0.3):
-                            double.add(lane, name, units=1 if key in unit else rng.randint(1, largest))
+                            units = 1 if key in unit else rng.randint(1, largest)
+                            if key == wide:
+                                units = min(2, weights[name])
+                            double.add(lane, name, units=units)
 
             top_up()
             truth()
@@ -1089,9 +1092,10 @@ class TestSBRScheduler:
                             waited[(lane, name)] += cost
                             assert waited[(lane, name)] <= turn_bound(weights[name],
                                 [weights[other] for other in projects[lane] if other != name]), (where, name)
-                    # P2: between two services of a unit-job entry that could always
-                    # be served, any other entry gets at most one turn.
-                    for watched in ("control", *sorted(unit - {unseen})):
+                    # P2: between two services of an entry that could always be served
+                    # and owes nothing, another gets at most one turn with unit jobs,
+                    # two when its jobs only fit its quantum.
+                    for watched in ("control", wide, *sorted(unit - {unseen})):
                         lane_level = watched == "control"
                         if watched not in (legal_lanes if lane_level else legal):
                             between.pop(watched, None)
@@ -1105,7 +1109,8 @@ class TestSBRScheduler:
                         total = between.setdefault(watched, Counter())
                         total[other] += cost
                         quantum = quanta[other] if lane_level else weights[other]
-                        assert total[other] <= quantum + largest - 1, (where, watched, other, total)
+                        rounds = 2 if watched == wide and weights["f"] > 1 else 1
+                        assert total[other] <= rounds * (quantum + largest - 1), (where, watched, other, total)
                     since.pop(row.canonical_project_key, None)
                     marked.discard(row.canonical_project_key)
                     truth()
@@ -1251,6 +1256,20 @@ class TestSBRScheduler:
             clock.advance(100)
             assert await scheduling.claim_next("full", lease_ms=600000) is None
             assert scheduling.metrics_snapshot().starvation_windows_ge_5s == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("delay", [0, 1000])
+    async def test_a_short_wait_after_a_long_job_is_not_counted(self, tmp_path, delay):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            await ready(store, intent(clock, "A", 0), bound)
+            first = await scheduling.claim_next("long", lease_ms=600000)
+            clock.advance(1000)
+            await ready(store, intent(clock, "A", 1), bound)
+            clock.advance(19000)
+            await finish(store, first)
+            clock.advance(delay)
+            assert await scheduling.claim_next("next", lease_ms=600000) is not None
+            assert scheduling.metrics_snapshot().starvation_windows_ge_5s == 0
 
     @pytest.mark.asyncio
     async def test_service_ends_a_wait_also_below_a_higher_project_cap(self, tmp_path):
