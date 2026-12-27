@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -128,7 +129,6 @@ class BackgroundSchedulerV1:
         self._byte_high_water = 0
         self._concurrency_high_water = 0
         self._starvation_windows_ge_5s = 0
-        self._has_recovered = False
 
     def _now(self) -> datetime:
         now = self._clock()
@@ -144,28 +144,28 @@ class BackgroundSchedulerV1:
             self._project_deficits.clear()
             self._lane_cursor = None
             self._project_cursors.clear()
-            eligible = self._eligible_partitions(snapshot, now)
-            lanes = [lane for lane in _LANES if any(key[0] == lane for key in eligible)]
-            self._lane_cursor = lanes[0] if lanes else None
-            for lane in lanes:
-                projects = sorted(project for candidate_lane, project in eligible if candidate_lane == lane)
-                self._project_cursors[lane] = projects[0] if projects else None
-            self._has_recovered = True
-            self._update_metrics(snapshot, now, {project for _, project in eligible})
+            claimable = self._claimable_partitions(snapshot, now)
+            uncapped = self._uncapped_partitions(claimable, snapshot)
+            self._update_metrics(snapshot, now, {project for _, project in uncapped})
             return snapshot
 
     async def claim_next(self, worker_id: str, *, lease_ms: int) -> DurableOperationReceiptV1 | None:
-        """Claim the next eligible partition through the C-08 store facade."""
+        """Claim the next eligible partition through the C-08 store facade.
+
+        Cursors and deficits are restored when the store's claim raises. Treat
+        any exception as possibly having leased a row: a clock or recovery
+        failure (or cancellation) after a successful claim loses the receipt
+        until its lease expires.
+        """
         if not isinstance(worker_id, str) or not worker_id:
             raise ValueError("worker_id must be a non-empty string")
         _positive_integer("lease_ms", lease_ms)
         async with self._lock:
             now = self._now()
             snapshot = await self._store.recover(now)
-            candidates = self._eligible_partitions(snapshot, now)
-            if not self._has_recovered:
-                self._seed_cursors(candidates)
-                self._has_recovered = True
+            claimable = self._claimable_partitions(snapshot, now)
+            self._retain_claimable(claimable)
+            candidates = self._uncapped_partitions(claimable, snapshot)
 
             excluded: set[tuple[BackgroundLane, str]] = set()
             attempts = len(candidates)
@@ -179,9 +179,13 @@ class BackgroundSchedulerV1:
                 if choice is None:
                     break
                 lane, project_key, _expected_cost = choice
-                receipt = await self._store.claim(
-                    BackgroundPartitionV1(project_key, lane), worker_id, lease_ms
-                )
+                try:
+                    receipt = await self._store.claim(
+                        BackgroundPartitionV1(project_key, lane), worker_id, lease_ms
+                    )
+                except BaseException:
+                    self._restore_scheduler_state(state_before_choice)
+                    raise
                 if receipt is None:
                     self._restore_scheduler_state(state_before_choice)
                     excluded.add((lane, project_key))
@@ -198,7 +202,7 @@ class BackgroundSchedulerV1:
                     for partition, rows in eligible.items()
                 }
                 remaining = {partition: rows for partition, rows in remaining.items() if rows}
-                self._advance_after_claim(lane, project_key, remaining)
+                self._advance_after_claim(lane, project_key, remaining, claimable)
                 self._project_starts[project_key] += 1
                 if (
                     worker_id not in self._worker_claims
@@ -208,15 +212,13 @@ class BackgroundSchedulerV1:
                 self._worker_claims[worker_id] += 1
                 after_now = self._now()
                 after = await self._store.recover(after_now)
-                current_eligible = self._capacity_eligible(
-                    self._eligible_partitions(after, after_now), after
-                )
+                waiting = self._uncapped_partitions(self._claimable_partitions(after, after_now), after)
                 self._eligible_since[project_key] = after_now
                 self._starved_projects.discard(project_key)
-                self._update_metrics(after, after_now, {project for _, project in current_eligible})
+                self._update_metrics(after, after_now, {project for _, project in waiting})
                 return receipt
 
-            self._update_metrics(snapshot, now, {project for _, project in self._capacity_eligible(candidates, snapshot)})
+            self._update_metrics(snapshot, now, {project for _, project in candidates})
             return None
 
     def metrics_snapshot(self) -> BackgroundSchedulerMetricsV1:
@@ -235,45 +237,49 @@ class BackgroundSchedulerV1:
             worker_claims=tuple(sorted(self._worker_claims.items())),
         )
 
-    def _seed_cursors(self, partitions) -> None:
-        eligible = set(partitions)
-        lanes = [lane for lane in _LANES if any(candidate_lane == lane for candidate_lane, _ in eligible)]
-        self._lane_cursor = self._lane_cursor if self._lane_cursor in lanes else (lanes[0] if lanes else None)
-        for lane in _LANES:
-            projects = sorted(project for candidate_lane, project in eligible if candidate_lane == lane)
-            self._project_cursors[lane] = (
-                self._project_cursors.get(lane)
-                if self._project_cursors.get(lane) in projects
-                else (projects[0] if projects else None)
-            )
+    def _retain_claimable(self, claimable) -> None:
+        """Drop DRR state only where no claimable work remains, caps and capacity aside."""
         self._project_deficits = {
-            key: value for key, value in self._project_deficits.items() if key in eligible
+            key: value for key, value in self._project_deficits.items() if key in claimable
         }
+        cursors: dict[BackgroundLane, str | None] = {}
+        for lane, cursor in self._project_cursors.items():
+            projects = sorted(project for candidate_lane, project in claimable if candidate_lane == lane)
+            if projects:
+                cursors[lane] = self._cycle_from(projects, cursor)[0]
+        self._project_cursors = cursors
 
-    def _eligible_partitions(
+    def _claimable_partitions(
         self,
         snapshot: BackgroundRecoverySnapshotV1,
         now: datetime,
     ) -> dict[tuple[BackgroundLane, str], list[DurableOperationReceiptV1]]:
         reclaimable = set(snapshot.reclaimable_operation_ids)
-        active_by_project: Counter[str] = Counter(
-            receipt.canonical_project_key
-            for receipt in snapshot.receipts
-            if receipt.state == "leased" and receipt.operation_id not in reclaimable
-        )
-        eligible: dict[tuple[BackgroundLane, str], list[DurableOperationReceiptV1]] = defaultdict(list)
+        claimable: dict[tuple[BackgroundLane, str], list[DurableOperationReceiptV1]] = defaultdict(list)
         for receipt in snapshot.receipts:
             is_ready = receipt.state == "ready"
             is_due_retry = receipt.state == "retry_wait" and receipt.next_attempt_at <= now
             is_expired_lease = receipt.state == "leased" and receipt.operation_id in reclaimable
             if not (is_ready or is_due_retry or is_expired_lease):
                 continue
-            if active_by_project[receipt.canonical_project_key] >= self._config.max_project_concurrency:
-                continue
-            eligible[(receipt.lane, receipt.canonical_project_key)].append(receipt)
-        for rows in eligible.values():
+            claimable[(receipt.lane, receipt.canonical_project_key)].append(receipt)
+        for rows in claimable.values():
             rows.sort(key=lambda row: (row.created_at, row.operation_id))
-        return dict(eligible)
+        return dict(claimable)
+
+    def _uncapped_partitions(self, claimable, snapshot):
+        """Return the claimable partitions whose project is below its concurrency cap."""
+        reclaimable = set(snapshot.reclaimable_operation_ids)
+        active_by_project: Counter[str] = Counter(
+            receipt.canonical_project_key
+            for receipt in snapshot.receipts
+            if receipt.state == "leased" and receipt.operation_id not in reclaimable
+        )
+        return {
+            partition: rows
+            for partition, rows in claimable.items()
+            if active_by_project[partition[1]] < self._config.max_project_concurrency
+        }
 
     def _capacity_eligible(self, candidates, snapshot):
         reclaimable = set(snapshot.reclaimable_operation_ids)
@@ -285,7 +291,10 @@ class BackgroundSchedulerV1:
         if len(active) >= self._config.global_concurrency:
             return {}
         active_by_lane = Counter(receipt.lane for receipt in active)
-        eligible_lanes = {lane for lane, _ in candidates}
+        # Durable and heavy share what the control reserve leaves, queued control or not.
+        non_control_full = len(active) - active_by_lane["control"] >= (
+            self._config.global_concurrency - self._config.control_reserved_slots
+        )
         result = {}
         heavy_limit = max(
             0,
@@ -297,14 +306,8 @@ class BackgroundSchedulerV1:
             lane, _ = partition
             if lane == "heavy" and active_by_lane["heavy"] >= heavy_limit:
                 continue
-            if lane == "durable" and active_by_lane["durable"] >= (
-                self._config.global_concurrency - self._config.control_reserved_slots
-            ):
+            if lane != "control" and non_control_full:
                 continue
-            if lane != "control" and "control" in eligible_lanes:
-                control_needed = max(0, self._config.control_reserved_slots - active_by_lane["control"])
-                if len(active) + 1 + control_needed > self._config.global_concurrency:
-                    continue
             result[partition] = rows
         return result
 
@@ -321,7 +324,6 @@ class BackgroundSchedulerV1:
         lanes = [lane for lane in _LANES if any(candidate_lane == lane for candidate_lane, _ in candidates)]
         if not lanes:
             return None
-        self._seed_cursors(candidates.keys())
         lane_order = self._cycle_from(lanes, self._lane_cursor)
         candidate_by_lane = {}
 
@@ -372,8 +374,6 @@ class BackgroundSchedulerV1:
         if not projects:
             return None
         cursor = self._project_cursors.get(lane)
-        if cursor not in projects:
-            cursor = projects[0]
         deficits = dict(self._project_deficits)
         cursors = dict(self._project_cursors)
         cursors[lane] = cursor
@@ -413,18 +413,17 @@ class BackgroundSchedulerV1:
             cursors[lane] = self._next(project, projects)
         return None
 
-    def _advance_after_claim(self, lane, project_key, candidates) -> None:
-        projects = sorted(project for candidate_lane, project in candidates if candidate_lane == lane)
-        if project_key in projects:
-            next_rows = candidates.get((lane, project_key), ())
-            next_cost = self._job_cost(next_rows[0].payload_bytes) if next_rows else None
-            key = (lane, project_key)
-            if next_cost is not None and self._project_deficits.get(key, 0) >= next_cost:
-                self._project_cursors[lane] = project_key
-            else:
-                self._project_cursors[lane] = self._next(project_key, projects)
+    def _advance_after_claim(self, lane, project_key, candidates, claimable) -> None:
+        # Positions advance in the ring of claimable work, so a blocked or
+        # drained successor never sends a cursor back to the first entry.
+        next_rows = candidates.get((lane, project_key))
+        if next_rows and self._project_deficits.get((lane, project_key), 0) >= self._job_cost(
+            next_rows[0].payload_bytes
+        ):
+            self._project_cursors[lane] = project_key
         else:
-            self._project_cursors[lane] = projects[0] if projects else None
+            ring = sorted({project_key, *(p for candidate_lane, p in claimable if candidate_lane == lane)})
+            self._project_cursors[lane] = self._next(project_key, ring)
         lane_rows = [
             row for (candidate_lane, _), rows in candidates.items() if candidate_lane == lane for row in rows
         ]
@@ -432,8 +431,7 @@ class BackgroundSchedulerV1:
         if lane_next_cost is not None and self._lane_deficits.get(lane, 0) >= lane_next_cost:
             self._lane_cursor = lane
         else:
-            lanes = [candidate_lane for candidate_lane in _LANES if any(k[0] == candidate_lane for k in candidates)]
-            self._advance_lane(lane, lanes)
+            self._advance_lane(lane, _LANES)
 
     def _update_metrics(self, snapshot, now, eligible_projects) -> None:
         active_ids = set(snapshot.reclaimable_operation_ids)
@@ -472,17 +470,16 @@ class BackgroundSchedulerV1:
     def _next(value, values):
         return values[(values.index(value) + 1) % len(values)]
 
-    @classmethod
-    def _cycle_from(cls, values, first):
+    @staticmethod
+    def _cycle_from(values, first):
+        """Rotate sorted values to start at ``first``, or at its successor when absent."""
         if not values:
             return ()
-        start = first if first in values else values[0]
-        index = values.index(start)
-        return tuple(values[index:] + values[:index])
+        index = 0 if first is None else bisect_left(values, first) % len(values)
+        return tuple(values[index:]) + tuple(values[:index])
 
     def _advance_lane(self, lane, lanes):
-        if lanes:
-            self._lane_cursor = self._next(lane, lanes) if lane in lanes else lanes[0]
+        self._lane_cursor = self._next(lane, lanes)
 
     def _scheduler_state(self):
         return (

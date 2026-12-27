@@ -632,6 +632,151 @@ class TestSBRScheduler:
                 f"rotating-worker-{ordinal}" for ordinal in range(8, 16)
             }
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("durable_traffic", [False, True])
+    @pytest.mark.parametrize("concurrency", [3, 4])
+    async def test_full_heavy_lane_does_not_reset_project_turns(self, tmp_path, concurrency, durable_traffic):
+        async with queue_world(tmp_path, concurrency=concurrency) as (clock, backend, store, scheduling, bound):
+            for project in ("A", "B", "C"):
+                for n in range(16):
+                    await ready(store, intent(clock, project, n), bound)
+            for n in range(16 if durable_traffic else 0):
+                await ready(store, intent(clock, "D", n, lane="durable"), bound)
+            held, starts = {"durable": [], "heavy": []}, Counter(A=0, B=0, C=0)
+
+            def hold(row):
+                held[row.lane].append(row)
+                if row.lane == "heavy":
+                    starts[row.canonical_project_key] += 1
+
+            while (row := await scheduling.claim_next("fill", lease_ms=600000)) is not None:
+                hold(row)
+            for _ in range(12):
+                # Each durable turn is decided while the heavy lane is full.
+                for lane in ("durable", "heavy"):
+                    if held[lane]:
+                        await finish(store, held[lane].pop(0))
+                        hold(await scheduling.claim_next("turn", lease_ms=600000))
+                assert max(starts.values()) - min(starts.values()) <= 1, starts
+                clock.advance(1000)
+            assert scheduling.metrics_snapshot().starvation_windows_ge_5s == 0
+
+    @pytest.mark.asyncio
+    async def test_full_heavy_lane_does_not_reset_project_credit(self, tmp_path):
+        async with queue_world(tmp_path, concurrency=3) as (clock, backend, store, scheduling, bound):
+            for n in range(12):
+                await ready(store, intent(clock, "A", n), bound)
+                await ready(store, intent(clock, "D", n, lane="durable"), bound)
+            await ready(store, intent(clock, "B", 0, size=4 * 65536), bound)
+            held = {}
+            for _ in range(2):
+                row = await scheduling.claim_next("fill", lease_ms=600000)
+                held[row.lane] = row
+            heavy = [held["heavy"].canonical_project_key]
+            for _ in range(8):
+                for lane in ("durable", "heavy"):
+                    await finish(store, held.pop(lane))
+                    row = await scheduling.claim_next("turn", lease_ms=600000)
+                    held[row.lane] = row
+                heavy.append(held["heavy"].canonical_project_key)
+            assert "B" in heavy, heavy
+
+    @pytest.mark.asyncio
+    async def test_project_cap_block_does_not_rewind_the_project_ring(self, tmp_path):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            models = required("scribe_mcp.background.models", "BackgroundPartitionV1")
+            for project in ("A", "B", "C", "D"):
+                for n in range(2):
+                    await ready(store, intent(clock, project, n), bound)
+            for expected in ("A", "B"):
+                row = await scheduling.claim_next("turn", lease_ms=1000)
+                assert row.canonical_project_key == expected
+                await finish(store, row)
+            # C is next, then reaches its project cap through another lane.
+            await ready(store, intent(clock, "C", 0, lane="control"), bound)
+            assert await store.claim(models.BackgroundPartitionV1("C", "control"), "elsewhere", 1000)
+            assert (await scheduling.claim_next("turn", lease_ms=1000)).canonical_project_key == "D"
+
+    @pytest.mark.asyncio
+    async def test_drained_project_does_not_rewind_the_project_ring(self, tmp_path):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            for project in ("A", "C"):
+                for n in range(4):
+                    await ready(store, intent(clock, project, n), bound)
+            await ready(store, intent(clock, "B", 0), bound)
+            served = []
+            for turn in range(6):
+                row = await scheduling.claim_next("turn", lease_ms=1000)
+                served.append(row.canonical_project_key)
+                await finish(store, row)
+                if row.canonical_project_key == "B":
+                    await ready(store, intent(clock, "B", turn + 1), bound)
+            assert served == ["A", "B", "C"] * 2
+
+    @pytest.mark.asyncio
+    async def test_drained_lane_does_not_rewind_the_lane_ring(self, tmp_path):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            for n in range(4):
+                await ready(store, intent(clock, "control", n, lane="control"), bound)
+                await ready(store, intent(clock, "heavy", n), bound)
+            await ready(store, intent(clock, "durable", 0, lane="durable"), bound)
+            served = []
+            for turn in range(6):
+                row = await scheduling.claim_next("turn", lease_ms=1000)
+                served.append(row.lane)
+                await finish(store, row)
+                if row.lane == "durable":
+                    await ready(store, intent(clock, "durable", turn + 1, lane="durable"), bound)
+            assert served == ["control", "durable", "heavy"] * 2
+
+    @pytest.mark.asyncio
+    async def test_starvation_window_runs_while_the_lane_is_full(self, tmp_path):
+        async with queue_world(tmp_path, concurrency=3) as (clock, backend, store, scheduling, bound):
+            for n in range(2):
+                await ready(store, intent(clock, "A", n), bound)
+            await ready(store, intent(clock, "B", 0), bound)
+            assert (await scheduling.claim_next("holder", lease_ms=600000)).canonical_project_key == "A"
+            await ready(store, intent(clock, "D", 0, lane="durable"), bound)
+            clock.advance(5000)
+            assert (await scheduling.claim_next("turn", lease_ms=600000)).lane == "durable"
+            # B waited on the full lane; A's backlog is held only by its own cap.
+            assert scheduling.metrics_snapshot().starvation_windows_ge_5s == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("control_reserve,durable_reserve", [(1, 1), (2, 0)])
+    async def test_durable_and_heavy_leases_leave_the_control_reserve_free(
+            self, tmp_path, control_reserve, durable_reserve):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            module = scheduler_contract()
+            scheduling = module.BackgroundSchedulerV1(store,
+                module.BackgroundSchedulerConfigV1(4, 1, control_reserve, durable_reserve),
+                clock=lambda: now(clock))
+            for project, lane in (("d1", "durable"), ("d2", "durable"), ("h1", "heavy"), ("h2", "heavy")):
+                await ready(store, intent(clock, project, 0, lane=lane), bound)
+            claims = [await scheduling.claim_next(f"fill-{n}", lease_ms=1000) for n in range(4)]
+            assert sum(row is not None for row in claims) == 4 - control_reserve
+            await ready(store, intent(clock, "late", 0, lane="control"), bound)
+            late = await scheduling.claim_next("late", lease_ms=1000)
+            assert late is not None and late.lane == "control"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+    async def test_failed_store_claim_restores_cursors_and_deficits(self, tmp_path, monkeypatch, error):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            for project in ("A", "B"):
+                for n in range(2):
+                    await ready(store, intent(clock, project, n), bound)
+            await finish(store, await scheduling.claim_next("turn", lease_ms=1000))
+            before = scheduling._scheduler_state()
+
+            async def failing(*args, **kwargs):
+                raise error()
+
+            monkeypatch.setattr(store, "claim", failing)
+            with pytest.raises(error):
+                await scheduling.claim_next("turn", lease_ms=1000)
+            assert scheduling._scheduler_state() == before
+
 
 class TestSBRWorker:
     def test_required_contract_is_present(self):
