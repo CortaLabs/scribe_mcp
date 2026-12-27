@@ -10,10 +10,12 @@ import hashlib
 import logging
 import tempfile
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import IO, Any, AsyncContextManager, AsyncIterator, Dict, Optional, Sequence
+from typing import IO, Any, AsyncContextManager, AsyncIterator, Dict, Mapping, Optional, Sequence
 
 # Import with absolute paths from scribe_mcp root
 from scribe_mcp.doc_management import errors as doc_errors
@@ -306,6 +308,67 @@ async def _document_mutation_lock(
         lock_identity = f"{root.as_posix()}\0doc:{doc_name}"
     async with _mutation_locks_for_identities([lock_identity]):
         yield
+
+
+@dataclass
+class GenerationStamp:
+    """Values a preview generated, which its apply must write again.
+
+    Server-side only: no public argument or response carries them.
+    """
+
+    at: datetime
+    actor_id: Optional[str] = None
+
+    def as_payload(self) -> Dict[str, Optional[str]]:
+        return {"at": self.at.isoformat(), "actor_id": self.actor_id}
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, Any]) -> "GenerationStamp":
+        return cls(at=datetime.fromisoformat(payload["at"]), actor_id=payload.get("actor_id"))
+
+
+_generation_stamp: ContextVar[Optional[GenerationStamp]] = ContextVar(
+    "scribe_generation_stamp", default=None
+)
+
+
+def new_generation_stamp() -> GenerationStamp:
+    return GenerationStamp(at=utcnow())
+
+
+def current_generation_stamp() -> Optional[GenerationStamp]:
+    return _generation_stamp.get()
+
+
+@contextmanager
+def pinned_generation(stamp: Optional[GenerationStamp]):
+    """Use ``stamp`` for generated values inside this block; ``None`` changes nothing."""
+
+    if stamp is None:
+        yield
+        return
+    token = _generation_stamp.set(stamp)
+    try:
+        yield
+    finally:
+        _generation_stamp.reset(token)
+
+
+def _generated_at() -> datetime:
+    stamp = _generation_stamp.get()
+    return stamp.at if stamp else utcnow()
+
+
+def _template_time_variables() -> Dict[str, str]:
+    """Time variables to hand a template so a pinned render does not read the clock."""
+
+    stamp = _generation_stamp.get()
+    now = _generated_at()
+    text = now.strftime("%Y-%m-%d %H:%M:%S UTC")
+    if stamp is None:
+        return {"timestamp": text}
+    return {"timestamp": text, "utcnow": now.isoformat(), "date_utc": text}
 
 
 def _derive_backup_family(
@@ -1001,7 +1064,8 @@ async def _apply_doc_change_unlocked(
         file_size_after = 0
         verification_passed = False
 
-        date_str = utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+        date_str = _generated_at().strftime("%Y-%m-%d %H:%M:%S UTC")
+        stamp = current_generation_stamp()
         actor_id = "Scribe"
         explicit_actor = False
         if isinstance(metadata, dict):
@@ -1009,7 +1073,9 @@ async def _apply_doc_change_unlocked(
             if isinstance(metadata_actor, str) and metadata_actor.strip():
                 actor_id = metadata_actor.strip()
                 explicit_actor = True
-        if not explicit_actor:
+        if not explicit_actor and stamp and stamp.actor_id:
+            actor_id = stamp.actor_id
+        elif not explicit_actor:
             try:
                 from scribe_mcp import server as server_module
 
@@ -1020,6 +1086,8 @@ async def _apply_doc_change_unlocked(
                         actor_id = resolved_actor.strip()
             except Exception:
                 pass
+        if stamp and not explicit_actor:
+            stamp.actor_id = actor_id
         frontmatter_extra: Dict[str, Any] = {}
 
         # === AUTO-TRANSFORM HOOK (opt-in via frontmatter) ===
@@ -1686,9 +1754,10 @@ async def _render_content(
 
             # Add timestamp to metadata
             enhanced_metadata = metadata.copy() if metadata else {}
-            enhanced_metadata.update({
-                "timestamp": utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
-            })
+            time_variables = _template_time_variables()
+            enhanced_metadata["timestamp"] = time_variables.pop("timestamp")
+            for key, value in time_variables.items():
+                enhanced_metadata.setdefault(key, value)
 
             # Render template
             rendered = engine.render_template(
@@ -1721,9 +1790,8 @@ async def _render_content(
                     security_mode="sandbox",
                 )
                 enhanced_metadata = metadata.copy() if metadata else {}
-                enhanced_metadata.setdefault(
-                    "timestamp", utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
-                )
+                for key, value in _template_time_variables().items():
+                    enhanced_metadata.setdefault(key, value)
                 rendered_inline = engine.render_string(
                     normalized,
                     metadata=enhanced_metadata,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import inspect
 import json
@@ -18,10 +19,14 @@ from scribe_mcp.doc_management.apply_preview import (
     ApplyPreviewService,
 )
 from scribe_mcp.doc_management.manager import (
+    GenerationStamp,
     MutationLockTarget,
     _apply_doc_change_unlocked,
     apply_doc_change,
     resolve_registered_doc_key,
+    current_generation_stamp,
+    new_generation_stamp,
+    pinned_generation,
     _resolve_doc_path,
 )
 from scribe_mcp.doc_management.rehome_transaction import (
@@ -319,6 +324,9 @@ async def _attach_apply_preview_affordance(
                 "project": str(active_project.get("name") or ""),
                 "paths": [str(path) for path in paths],
             }
+        stamp = current_generation_stamp()
+        if stamp is not None:
+            target_binding["generation"] = stamp.as_payload()
         binding = ApplyPreviewBinding(
             principal_id=scope["principal_id"],
             session_id=scope["session_id"],
@@ -446,7 +454,12 @@ class _RuntimeRetainedIntentExecutor:
             rehome_binding = RehomeCompositeBinding.from_storage_payload(
                 target_binding["rehome"]
             )
-        return await self._execute(dict(normalized_intent), fence, rehome_binding)
+        generation = (
+            target_binding.get("generation") if isinstance(target_binding, dict) else None
+        )
+        stamp = GenerationStamp.from_payload(generation) if generation else None
+        with pinned_generation(stamp):
+            return await self._execute(dict(normalized_intent), fence, rehome_binding)
 
 
 def _normalized_manage_docs_intent(
@@ -3117,6 +3130,23 @@ async def _resolve_case_report_registered_key(
     )
 
 
+def _fix_generated_values_for_preview(
+    handler: Callable[..., Awaitable[Dict[str, Any]]],
+) -> Callable[..., Awaitable[Dict[str, Any]]]:
+    """Give every preview one set of generated values for its receipt to retain."""
+
+    @functools.wraps(handler)
+    async def _handle(**kwargs: Any) -> Dict[str, Any]:
+        stamp = None
+        if kwargs.get("dry_run") and current_generation_stamp() is None:
+            stamp = new_generation_stamp()
+        with pinned_generation(stamp):
+            return await handler(**kwargs)
+
+    return _handle
+
+
+@_fix_generated_values_for_preview
 async def handle_manage_docs_request(
     *,
     action: str,
