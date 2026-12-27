@@ -276,6 +276,8 @@ class BackgroundSchedulerV1:
                 if running + 1 >= self._config.max_project_concurrency:
                     self._capped.add(project_key)
                 after_now = self._now()
+                # The service ends here; ``now`` above stands only if the clock failed.
+                self._floors[project_key] = after_now
                 self._update_metrics(await self._store.recover(after_now), after_now)
                 return receipt
 

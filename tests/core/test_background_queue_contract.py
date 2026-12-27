@@ -1170,6 +1170,7 @@ class TestSBRScheduler:
             models = required("scribe_mcp.background.models", "BackgroundPartitionV1")
             scheduling = module.BackgroundSchedulerV1(store,
                 module.BackgroundSchedulerConfigV1(4, 1, 1, 1, durable_quantum=2), clock=lambda: now(clock))
+            bound = limits(size=8 << 20, project_size=4 << 20)
             await ready(store, intent(clock, "X", 0, lane="control"), bound)
             assert await store.claim(models.BackgroundPartitionV1("X", "control"), "elsewhere", 600000)
             await ready(store, intent(clock, "X", 0, lane="durable"), bound)
@@ -1291,6 +1292,26 @@ class TestSBRScheduler:
             clock.advance(19000)
             leased = next(row for row in (await recover(now(clock))).receipts if row.state == "leased")
             await finish(store, leased)
+            assert await scheduling.claim_next("next", lease_ms=600000) is not None
+            assert scheduling.metrics_snapshot().starvation_windows_ge_5s == 0
+
+    @pytest.mark.asyncio
+    async def test_the_wait_after_a_slow_claim_starts_when_it_returned(self, tmp_path, monkeypatch):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            module = scheduler_contract()
+            scheduling = module.BackgroundSchedulerV1(store,
+                module.BackgroundSchedulerConfigV1(4, 3, 0, 0), clock=lambda: now(clock))
+            for n in range(2):
+                await ready(store, intent(clock, "A", n), bound)
+            claim = store.claim
+
+            async def slow(*args, **kwargs):
+                clock.advance(10000)
+                return await claim(*args, **kwargs)
+
+            monkeypatch.setattr(store, "claim", slow)
+            assert await scheduling.claim_next("slow", lease_ms=600000) is not None
+            clock.advance(4999)
             assert await scheduling.claim_next("next", lease_ms=600000) is not None
             assert scheduling.metrics_snapshot().starvation_windows_ge_5s == 0
 
