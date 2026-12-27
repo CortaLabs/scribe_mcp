@@ -7,7 +7,7 @@ The current delta is confined to recognition in `src/scribe_mcp/doc_management/s
 
 ### Retained 2.15.40 evidence
 
-The current repair delta stays in the existing file_lock boundary, WAL test module and six metadata surfaces. Ownership is relinquished before intermediate close, with real descriptor-reuse/error protection and coordinated POSIX portalocker/fcntl process exclusion guards. Storage collection includes the guards; prior functions and WAL-through-EOF source remain. Targeted checks pass. No new dependency, protocol, polling or durability change; no final speedup or native Windows claim. Independent delta review, package/publication and live gates remain pending.
+The current repair delta stays in the existing file_lock boundary, WAL test module and six metadata surfaces. Ownership is relinquished before intermediate close, with real descriptor-reuse/error protection and coordinated POSIX portalocker/fcntl process exclusion guards. Storage collection includes the guards; prior functions and WAL-through-EOF source remain. Targeted checks pass. No new dependency, protocol, polling or durability change; no final speedup or native Windows claim. As of 2026-11-02, independent behavioral and quality reviews, the wheel and source builds with metadata checks, and a clean-room install have passed. Publication and supervised live acceptance are tracked separately and are not claimed here.
 
 ### Retained 2.15.39 evidence
 

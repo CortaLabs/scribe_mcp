@@ -5,7 +5,7 @@ Release framing: **2.15.41 research-scaffold quality maintenance candidate, reta
 
 `2.15.41` restores recognition of the shipped research template's unfilled defaults through existing SCF warnings and readiness blockers. Populated content and code examples remain valid; native scope parsing, public APIs, schemas and SDK support are retained. Targeted source checks pass; independent review, package verification, live adoption and publication remain pending. This does not claim detection of arbitrary English placeholders.
 
-`2.15.40` relinquishes intermediate descriptor ownership before close, including close-then-raise/reuse failures. Coordinated POSIX portalocker/fcntl subprocess guards verify held timeout/exclusion, acquisition after release and bypass sensitivity; all added guards are selected by storage collection. Targeted checks pass. Deadline, cadence, WAL/durability and SDK contracts remain; native Windows, independent delta review, package and live/publication acceptance remain unverified.
+`2.15.40` relinquishes intermediate descriptor ownership before close, including close-then-raise/reuse failures. Coordinated POSIX portalocker/fcntl subprocess guards verify held timeout/exclusion, acquisition after release and bypass sensitivity; all added guards are selected by storage collection. Targeted checks pass. Deadline, cadence, WAL/durability and SDK contracts remain; native Windows remains unverified. As of 2026-11-02, independent behavioral and quality reviews, the wheel and source builds with metadata checks, and a clean-room install have passed. Publication and supervised live acceptance are tracked separately and are not claimed here.
 
 `2.15.39` restores Windows fallback capability detection, a shared monotonic lock timeout and descriptor cleanup, including failed replacement-open reuse. Mechanism order, sibling exclusion, polling cadence, sandbox and three-fsync WAL durability remain unchanged. Sixty scoped source checks pass; Windows paths are simulated, not native certification. Faster polling was rejected after CPU/retry and retained-history median regressions; no final performance/SLO guarantee is claimed. Independent review, package, live and publication gates remain pending.
 
@@ -69,7 +69,7 @@ It adds one new governed repair-planning capability and continues to carry the p
 | Core (`scribe-mcp`) | Status | Intended use |
 | --- | --- | --- |
 | `2.15.41` | Source candidate | Recognizes known research-template defaults through existing SCF blockers; targeted checks pass; review/package/live/publication pending. |
-| `2.15.40` | Source candidate | Relinquishes descriptor ownership before close; coordinated POSIX process exclusion and storage guards pass; delta review/package/live/publication pending. |
+| `2.15.40` | Source candidate | Relinquishes descriptor ownership before close; coordinated POSIX process exclusion and storage guards pass; reviews, builds and clean-room install passed 2026-11-02; live/publication tracked separately. |
 | `2.15.39` | Source candidate | File-lock capability/deadline/cleanup and descriptor-reuse repair; polling unchanged, native Windows and review/package/live/publication unverified. |
 | `2.15.38` | Source candidate | Removes redundant quality parsing; component parity and CPU checks pass; review/package/live/publication pending. |
 | `2.15.37` | Source candidate | Bounded cooperative WAL interleaving proof; independent review, package/live and publication checks pending. |
