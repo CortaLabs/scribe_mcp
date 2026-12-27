@@ -838,17 +838,32 @@ class _Clock:
     def __init__(self) -> None:
         self.now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
 
-    def __call__(self) -> datetime:
-        return self.now
-
     def advance(self) -> None:
         self.now += timedelta(seconds=5)
+
+
+# Every module that reads the clock while a document is generated.
+_CLOCK_MODULES = (
+    "scribe_mcp.utils.time",
+    "scribe_mcp.template_engine.engine",
+    "scribe_mcp.doc_management.special_create",
+    "scribe_mcp.doc_management.special_indexes",
+    "scribe_mcp.doc_management.naming",
+)
 
 
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     fake = _Clock()
-    monkeypatch.setattr("scribe_mcp.doc_management.manager.utcnow", fake)
+
+    class _ClockedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fake.now.astimezone(tz) if tz else fake.now.replace(tzinfo=None)
+
+    for module in _CLOCK_MODULES:
+        # raising=False: a module need not import the name at all.
+        monkeypatch.setattr(f"{module}.datetime", _ClockedDatetime, raising=False)
     return fake
 
 
