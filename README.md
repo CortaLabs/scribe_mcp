@@ -45,7 +45,9 @@ Scribe turns that into a tighter loop:
 
 ## Current release highlights
 
-Development candidate: `scribe-mcp 3.3.84` · Updated: `2026-12-27`
+Development candidate: `scribe-mcp 3.3.85` · Updated: `2026-12-27`
+
+Document quality checks now recognize the default text of the shipped research template, so an unfilled research document is reported as not ready.
 
 File locking now applies one timeout across its fallback mechanisms and closes its descriptors safely when a release or close fails. Document quality checks reuse parsed frontmatter and skip inline parsing that cannot contain code. Polling cadence, lock order and durability are unchanged.
 

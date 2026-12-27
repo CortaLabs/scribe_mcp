@@ -1,9 +1,11 @@
 # Release Surface
 
 Updated: **2026-12-27**
-Applies to: **v3.3.84 development candidate; default projection, integration and fleet acceptance pending**
+Applies to: **v3.3.85 development candidate; default projection, integration and fleet acceptance pending**
 
 ## Development candidate
+
+The 3.3.85 checkpoint integrates the reviewed 2.15.41 research-scaffold repair. Quality analysis recognizes the shipped research template's bracket defaults and instruction lines through the existing SCF rules, so an unfilled research document is blocked while populated research, dates, links and code examples remain valid. No parser, cache or public API was added. Package and live verification remain pending.
 
 The 3.3.84 checkpoint integrates two reviewed maintenance repairs. From 2.15.38, quality analysis reuses parsed frontmatter and skips inline parsing where raw text has no backtick; code scopes and warnings are preserved. From 2.15.39 and 2.15.40, file locking shares one monotonic deadline across mechanisms and gives up descriptor ownership before closing, so a failed close cannot affect a reused descriptor. Lock order, polling cadence and durability flushes are unchanged. Windows behavior is simulated in tests, not certified; package and live verification remain pending.
 
