@@ -1164,6 +1164,26 @@ class TestSBRScheduler:
             assert max(rates) / min(rates) < 1.05, served
 
     @pytest.mark.asyncio
+    async def test_a_blocked_lane_keeps_its_place(self, tmp_path):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            models = required("scribe_mcp.background.models", "BackgroundPartitionV1")
+            lanes = {"control": "c", "durable": "d", "heavy": "h"}
+            for lane, project in lanes.items():
+                for n in range(4):
+                    await ready(store, intent(clock, project, n, lane=lane), bound)
+            served = []
+            # One lease of its own holds a project at its cap, so its lane sits out
+            # this decision: durable, then heavy, then durable again.
+            for blocked in ("durable", "heavy", "durable"):
+                partition = models.BackgroundPartitionV1(lanes[blocked], blocked)
+                held = await store.claim(partition, "elsewhere", 600000)
+                row = await scheduling.claim_next("turn", lease_ms=600000)
+                served.append(row.lane)
+                await finish(store, row)
+                await finish(store, held)
+            assert served == ["control", "durable", "heavy"]
+
+    @pytest.mark.asyncio
     async def test_capped_small_job_does_not_keep_its_lane_in_front(self, tmp_path):
         async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
             module = scheduler_contract()
