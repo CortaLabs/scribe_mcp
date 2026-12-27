@@ -1105,12 +1105,13 @@ _CREATE_CASES = {
 
 
 def _documents(root: Path) -> set[Path]:
-    """Every markdown document in the repo apart from the maintained indexes."""
+    """Every markdown document in the repo apart from maintained indexes and logs."""
 
     return {
         path.resolve()
         for path in root.rglob("*.md")
-        if "INDEX" not in path.name and path.name != "PROGRESS_LOG.md"
+        if "INDEX" not in path.name
+        and path.name not in {"PROGRESS_LOG.md", "DOC_LOG.md"}
     }
 
 
