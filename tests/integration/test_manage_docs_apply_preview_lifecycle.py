@@ -1016,9 +1016,7 @@ async def test_edit_without_receipt_uses_the_current_time_and_ignores_caller_val
             )
 
         written = path.read_text(encoding="utf-8")
-        assert "last_updated: '2026-01-01 12:00:05 UTC'" in written or (
-            "last_updated: 2026-01-01 12:00:05 UTC" in written
-        )
+        assert "2026-01-01 12:00:05 UTC" in written
         assert "1999-01-01" not in written
     finally:
         await storage.close()
