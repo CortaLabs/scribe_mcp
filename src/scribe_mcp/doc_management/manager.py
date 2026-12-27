@@ -355,16 +355,16 @@ def pinned_generation(stamp: Optional[GenerationStamp]):
         _generation_stamp.reset(token)
 
 
-def _generated_at() -> datetime:
+def generated_at() -> datetime:
     stamp = _generation_stamp.get()
     return stamp.at if stamp else utcnow()
 
 
-def _template_time_variables() -> Dict[str, str]:
+def template_time_variables() -> Dict[str, str]:
     """Time variables to hand a template so a pinned render does not read the clock."""
 
     stamp = _generation_stamp.get()
-    now = _generated_at()
+    now = generated_at()
     text = now.strftime("%Y-%m-%d %H:%M:%S UTC")
     if stamp is None:
         return {"timestamp": text}
@@ -1064,7 +1064,7 @@ async def _apply_doc_change_unlocked(
         file_size_after = 0
         verification_passed = False
 
-        date_str = _generated_at().strftime("%Y-%m-%d %H:%M:%S UTC")
+        date_str = generated_at().strftime("%Y-%m-%d %H:%M:%S UTC")
         stamp = current_generation_stamp()
         actor_id = "Scribe"
         explicit_actor = False
@@ -1754,7 +1754,7 @@ async def _render_content(
 
             # Add timestamp to metadata
             enhanced_metadata = metadata.copy() if metadata else {}
-            time_variables = _template_time_variables()
+            time_variables = template_time_variables()
             enhanced_metadata["timestamp"] = time_variables.pop("timestamp")
             for key, value in time_variables.items():
                 enhanced_metadata.setdefault(key, value)
@@ -1790,7 +1790,7 @@ async def _render_content(
                     security_mode="sandbox",
                 )
                 enhanced_metadata = metadata.copy() if metadata else {}
-                for key, value in _template_time_variables().items():
+                for key, value in template_time_variables().items():
                     enhanced_metadata.setdefault(key, value)
                 rendered_inline = engine.render_string(
                     normalized,

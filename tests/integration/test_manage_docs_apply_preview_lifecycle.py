@@ -1089,3 +1089,85 @@ async def test_version_one_rehome_receipt_still_applies(
         assert not architecture.exists()
     finally:
         await storage.close()
+
+
+# --- create writes the previewed file at the previewed path -------------------
+
+_CREATE_CASES = {
+    "research": {"doc_name": "boundary_study", "metadata": {"doc_type": "research"}},
+    "bug": {"metadata": {"doc_type": "bug", "category": "logic"}},
+    "security": {"metadata": {"doc_type": "security", "category": "auth"}},
+    "review": {"metadata": {"doc_type": "review", "stage": "phase_one"}},
+    "agent_card": {
+        "metadata": {"doc_type": "agent_card", "agent_name": "carded", "stage": "phase_one"}
+    },
+}
+
+
+def _documents(root: Path) -> set[Path]:
+    """Every markdown document in the repo apart from the maintained indexes."""
+
+    return {
+        path.resolve()
+        for path in root.rglob("*.md")
+        if "INDEX" not in path.name and path.name != "PROGRESS_LOG.md"
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_CREATE_CASES))
+async def test_create_applied_on_the_next_day_writes_the_previewed_file(
+    tmp_path: Path, test_agent: str, clock: _Clock, case: str
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    root = Path(str(project["root"]))
+    clock.now = datetime(2026, 1, 1, 23, 59, 50, tzinfo=timezone.utc)
+    try:
+        with _isolated_runtime(state_manager, storage, project, execution):
+            preview = await manage_docs(
+                action="create",
+                dry_run=True,
+                agent=test_agent,
+                **json.loads(json.dumps(_CREATE_CASES[case])),
+            )
+            assert "apply" in preview, preview
+            receipt = preview["apply"]["receipt"]
+            record = await _stored_record(storage, receipt)
+            predicted = json.loads(record.predicted_after_json)["paths"][-1]
+            before = _documents(root)
+
+            clock.now += timedelta(seconds=90)
+            applied = await _apply(receipt, test_agent)
+            new_documents = _documents(root) - before
+            replayed = await _apply(receipt, test_agent)
+
+        target = Path(predicted["path"])
+        assert applied["code"] == "APPLY_RECEIPT_APPLIED", applied
+        assert new_documents == {target}
+        assert _sha(target) == predicted["sha256"]
+        assert "2026-01-02" not in target.read_text(encoding="utf-8")
+        assert "2026-01-02" not in str(target)
+        assert replayed["code"] == "APPLY_RECEIPT_REPLAYED"
+        assert _documents(root) - before == {target}
+    finally:
+        await storage.close()
+
+
+async def test_create_without_receipt_uses_the_current_time(
+    tmp_path: Path, test_agent: str, clock: _Clock
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    clock.now = datetime(2026, 3, 4, 5, 6, 7, tzinfo=timezone.utc)
+    try:
+        with _isolated_runtime(state_manager, storage, project, execution):
+            created = await manage_docs(
+                action="create",
+                metadata={"doc_type": "review", "stage": "phase_one"},
+                dry_run=False,
+                agent=test_agent,
+            )
+
+        path = Path(created["path"])
+        assert path.name == "REVIEW_REPORT_phase_one_2026-03-04_0506.md"
+        assert "2026-03-04 05:06:07 UTC" in path.read_text(encoding="utf-8")
+    finally:
+        await storage.close()

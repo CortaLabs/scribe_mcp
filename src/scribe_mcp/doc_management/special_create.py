@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import re
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional
 
@@ -23,6 +22,8 @@ from scribe_mcp.doc_management.intelligence_exports import _policy_digest
 from scribe_mcp.doc_management.naming import normalize_research_doc_name
 from scribe_mcp.doc_management.manager import (
     DocumentOperationError,
+    generated_at,
+    template_time_variables,
 )
 from scribe_mcp.tools.agent_project_utils import resolve_authoritative_write_scope
 from scribe_mcp.tools.append_entry import append_entry
@@ -491,7 +492,7 @@ async def handle_special_document_creation(
 
     project_root = Path(project.get("root", ""))
     docs_dir = _project_docs_dir(project, project_root)
-    now = datetime.now(timezone.utc)
+    now = generated_at()
     timestamp_str = now.strftime("%Y-%m-%d %H:%M:%S UTC")
     execution_context = None
     if hasattr(server_module, "get_execution_context"):
@@ -717,8 +718,9 @@ async def handle_special_document_creation(
             context,
         )
 
+    # Templates take their time from here; values the caller supplied still win.
     prepared_metadata = _build_special_metadata(
-        project, metadata, agent_id, extra_metadata
+        project, {**template_time_variables(), **metadata}, agent_id, extra_metadata
     )
 
     rendered_content = _resolve_inline_special_content(content, metadata)
