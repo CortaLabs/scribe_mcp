@@ -16,6 +16,7 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+from itertools import combinations
 from pathlib import Path
 from time import perf_counter
 from types import SimpleNamespace
@@ -984,6 +985,29 @@ class TestSBRScheduler:
                             passed[(lane, name)] += 1
                             others = sum(weights.get(other, 1) for other in projects[lane] if other != name)
                             assert passed[(lane, name)] <= others, (where, lane, name)
+            # Weighted share, measured with each job ended before the next decision
+            # and starting from whatever turns and credit the random orders left.
+            for lease in double.live(now(clock)):
+                del double.rows[lease.operation_id]
+            clock.advance(2000)
+            starts = Counter()
+            for turn in range(72):
+                for lane, names in projects.items():
+                    for name in names:
+                        if sum(row.state == "ready" and (row.lane, row.canonical_project_key)
+                               == (lane, name) for row in double.rows.values()) < 2:
+                            double.add(lane, name)
+                row = await scheduling.claim_next("share", lease_ms=60000)
+                del double.rows[row.operation_id]
+                starts[row.lane] += 1
+                starts[(row.lane, row.canonical_project_key)] += 1
+                where = f"seed={seed} shape={shape} options={options} share turn={turn}"
+                for one, two in combinations(projects, 2):
+                    assert abs(starts[one] / quanta[one] - starts[two] / quanta[two]) <= 2, (where, starts)
+                for lane, names in projects.items():
+                    for one, two in combinations(names, 2):
+                        assert abs(starts[(lane, one)] / weights.get(one, 1)
+                                   - starts[(lane, two)] / weights.get(two, 1)) <= 2, (where, starts)
 
     @pytest.mark.asyncio
     async def test_control_leaves_the_durable_reserve_only_while_durable_waits(self, tmp_path):
