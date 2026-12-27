@@ -484,6 +484,154 @@ class TestSBRScheduler:
             clock.advance(2000)
             assert (await scheduling.claim_next("due", lease_ms=1000)).operation_id == a.operation_id
 
+    @pytest.mark.asyncio
+    async def test_durable_lane_can_use_its_reserved_capacity(self, tmp_path):
+        async with queue_world(tmp_path, concurrency=2) as (clock, backend, store, scheduling, bound):
+            module = scheduler_contract()
+            projects = await canonical_projects(backend, tmp_path / "identities", ("durable",))
+            scheduling = module.BackgroundSchedulerV1(
+                store,
+                module.BackgroundSchedulerConfigV1(2, 1, 0, 2),
+                clock=lambda: now(clock),
+            )
+            receipt = await ready(store, intent(clock, projects["durable"], 0, lane="durable"), bound)
+
+            claimed = await scheduling.claim_next("durable-worker", lease_ms=1000)
+
+            assert claimed is not None
+            assert claimed.operation_id == receipt.operation_id
+            snapshot = await store.recover(now(clock))
+            assert [row.operation_id for row in snapshot.receipts if row.state == "leased"] == [
+                receipt.operation_id
+            ]
+
+    @pytest.mark.asyncio
+    async def test_durable_reserve_does_not_reduce_capacity_when_control_reserve_is_zero(self, tmp_path):
+        async with queue_world(tmp_path, concurrency=3) as (clock, backend, store, scheduling, bound):
+            module = scheduler_contract()
+            projects = await canonical_projects(backend, tmp_path / "identities", ("A", "B", "C"))
+            scheduling = module.BackgroundSchedulerV1(
+                store,
+                module.BackgroundSchedulerConfigV1(3, 1, 0, 2),
+                clock=lambda: now(clock),
+            )
+            for ordinal, project in enumerate(projects.values()):
+                await ready(store, intent(clock, project, ordinal, lane="durable"), bound)
+
+            claims = [
+                await scheduling.claim_next(f"durable-worker-{index}", lease_ms=1000)
+                for index in range(3)
+            ]
+
+            assert all(claim is not None and claim.lane == "durable" for claim in claims)
+            snapshot = await store.recover(now(clock))
+            leased = [row for row in snapshot.receipts if row.state == "leased"]
+            assert len(leased) == 3
+            assert len({row.canonical_project_key for row in leased}) == 3
+
+    @pytest.mark.asyncio
+    async def test_larger_control_reserve_is_not_available_to_durable_lane(self, tmp_path):
+        async with queue_world(tmp_path, concurrency=4) as (clock, backend, store, scheduling, bound):
+            module = scheduler_contract()
+            projects = await canonical_projects(backend, tmp_path / "identities", ("A", "B", "C", "D"))
+            scheduling = module.BackgroundSchedulerV1(
+                store,
+                module.BackgroundSchedulerConfigV1(4, 1, 2, 0),
+                clock=lambda: now(clock),
+            )
+            for ordinal, project in enumerate(projects.values()):
+                await ready(store, intent(clock, project, ordinal, lane="durable"), bound)
+
+            claims = [
+                await scheduling.claim_next(f"durable-worker-{index}", lease_ms=1000)
+                for index in range(4)
+            ]
+
+            assert all(claim is not None for claim in claims[:2])
+            assert claims[2:] == [None, None]
+            snapshot = await store.recover(now(clock))
+            leased = [row for row in snapshot.receipts if row.state == "leased"]
+            assert len(leased) == 2
+            assert all(row.lane == "durable" for row in leased)
+            assert len({row.canonical_project_key for row in leased}) == 2
+            assert snapshot.pending_items == 4
+
+    @pytest.mark.asyncio
+    async def test_mixed_lane_reserves_and_project_caps_hold_at_each_lease_checkpoint(self, tmp_path):
+        async with queue_world(tmp_path, concurrency=4) as (clock, backend, store, scheduling, bound):
+            module = scheduler_contract()
+            labels = ("control-a", "control-b", "durable-a", "durable-b", "heavy-a", "heavy-b", "heavy-c")
+            projects = await canonical_projects(backend, tmp_path / "identities", labels)
+            scheduling = module.BackgroundSchedulerV1(
+                store,
+                module.BackgroundSchedulerConfigV1(4, 1, 1, 1),
+                clock=lambda: now(clock),
+            )
+            for ordinal, label in enumerate(labels):
+                lane = label.split("-")[0]
+                await ready(store, intent(clock, projects[label], ordinal, lane=lane), bound)
+
+            claimed_ids = set()
+            for index in range(4):
+                claimed = await scheduling.claim_next(f"mixed-worker-{index}", lease_ms=1000)
+                assert claimed is not None
+                assert claimed.operation_id not in claimed_ids
+                claimed_ids.add(claimed.operation_id)
+
+                snapshot = await store.recover(now(clock))
+                leased = [row for row in snapshot.receipts if row.state == "leased"]
+                by_lane = Counter(row.lane for row in leased)
+                by_project = Counter(row.canonical_project_key for row in leased)
+                control_pending = any(
+                    row.state == "ready" and row.lane == "control" for row in snapshot.receipts
+                )
+                durable_pending = any(
+                    row.state == "ready" and row.lane == "durable" for row in snapshot.receipts
+                )
+                control_reserve = max(0, 1 - by_lane["control"]) if control_pending else 0
+                durable_reserve = max(0, 1 - by_lane["durable"]) if durable_pending else 0
+
+                assert len(leased) <= 4
+                assert max(by_project.values(), default=0) <= 1
+                assert by_lane["heavy"] <= 2
+                assert len(leased) + control_reserve + durable_reserve <= 4
+
+            assert len(claimed_ids) == 4
+
+    @pytest.mark.asyncio
+    async def test_worker_claim_metrics_keep_actual_ids_with_bounded_retention(self, tmp_path):
+        async with queue_world(tmp_path, concurrency=4) as (clock, backend, store, scheduling, bound):
+            module = scheduler_contract()
+            labels = tuple(f"project-{index}" for index in range(16))
+            projects = await canonical_projects(backend, tmp_path / "identities", labels)
+            scheduling = module.BackgroundSchedulerV1(
+                store,
+                module.BackgroundSchedulerConfigV1(4, 1, 0, 0),
+                clock=lambda: now(clock),
+            )
+            counts = Counter()
+            for ordinal, label in enumerate(labels[:8]):
+                await ready(store, intent(clock, projects[label], ordinal, lane="heavy"), bound)
+                worker_id = f"worker-{ordinal % 2}"
+                claimed = await scheduling.claim_next(worker_id, lease_ms=1000)
+                assert claimed is not None
+                counts[worker_id] += 1
+                await finish(store, claimed)
+
+            assert dict(scheduling.metrics_snapshot().worker_claims) == counts
+
+            for ordinal, label in enumerate(labels[8:], start=8):
+                await ready(store, intent(clock, projects[label], ordinal, lane="heavy"), bound)
+                claimed = await scheduling.claim_next(f"rotating-worker-{ordinal}", lease_ms=1000)
+                assert claimed is not None
+                await finish(store, claimed)
+
+            worker_claims = dict(scheduling.metrics_snapshot().worker_claims)
+            assert 0 < len(worker_claims) <= 4
+            assert set(worker_claims) <= {"worker-0", "worker-1"} | {
+                f"rotating-worker-{ordinal}" for ordinal in range(8, 16)
+            }
+
 
 class TestSBRWorker:
     def test_required_contract_is_present(self):
