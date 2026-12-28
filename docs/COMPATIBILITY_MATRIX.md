@@ -1,15 +1,15 @@
 # Compatibility Matrix
 
 Updated: **2026-12-27**
-Release framing: **3.3.88 development candidate; latest MCP SDK and protocol**
+Release framing: **3.3.89 development candidate; latest MCP SDK and protocol**
 
 ## Development status
 
 The 3.x support policy targets MCP protocol `2026-07-28` with the latest SDK, currently `2.3.0`, over stdio or Streamable HTTP. The package accepts compatible SDK 2.x releases (`mcp>=2.0.0,<3.0`); release verification targets the latest SDK rather than certifying every older minor. SDK 1.x and older protocol revisions are unsupported. Obsolete compatibility-code removal and explicit old-request rejection remain required before this development candidate can release. The migration baseline below is historical evidence.
 
-The current candidate carries the reviewed 2.15.36 PostgreSQL initialization, 2.15.37 WAL interleaving, 2.15.38 quality-parsing, 2.15.40 file-lock and 2.15.41 research-scaffold repairs alongside the 2.15.34 maintenance fixes for project bindings, SQLite startup and cleanup, and atomic entry/metric writes. Current-protocol stdio and HTTP verification use SDK `2.3.0`.
+The current candidate carries the reviewed 2.15.36 PostgreSQL initialization, 2.15.37 WAL interleaving, 2.15.38 quality-parsing, 2.15.40 file-lock, 2.15.41 research-scaffold and 2.15.42 preview-apply repairs alongside the 2.15.34 maintenance fixes for project bindings, SQLite startup and cleanup, and atomic entry/metric writes. Current-protocol stdio and HTTP verification use SDK `2.3.0`.
 
-The current candidate is `scribe-mcp==3.3.88`. Binding-context, bounded default output, schema, background integration and live acceptance remain open. The pure preview/full projector is inactive; the 2 KiB default-response limit is not yet certified. Default response budgets use token estimates, separate from exact UTF-8 byte counts. The native exact-token component is source-verified; installed offline validation remains pending. See [release status and checkpoint history](RELEASE_SURFACE.md) for verified changes and remaining gates. This candidate has not been published.
+The current candidate is `scribe-mcp==3.3.89`. Binding-context, bounded default output, schema, background integration and live acceptance remain open. The pure preview/full projector is inactive; the 2 KiB default-response limit is not yet certified. Default response budgets use token estimates, separate from exact UTF-8 byte counts. The native exact-token component is source-verified; installed offline validation remains pending. See [release status and checkpoint history](RELEASE_SURFACE.md) for verified changes and remaining gates. This candidate has not been published.
 
 ## Historical migration baseline
 
@@ -28,7 +28,7 @@ The carried maintenance line rejects hollow `append_entry` payloads before any w
 
 It adds one new governed repair-planning capability and continues to carry the prior in-line capabilities: fast same-binding `set_project` reuse, queryable tool runtime telemetry, append/read timing surfaces, physical/logical reconciliation diagnostics, managed-doc case-report path repairs, unified create contract with anchored sections payload, structured error remediation envelopes, session write-authority contract, logging-never-blocked healing, agent-ready quality-check output, Atlas bulk quality checks, and Scribe write-barrier safety:
 
-- **Core package version:** `scribe-mcp==3.3.88` (development candidate; publication pending)
+- **Core package version:** `scribe-mcp==3.3.89` (development candidate; publication pending)
 - **Python / SDK support:** Python `>=3.11`; `mcp>=2.0.0,<3.0`
 - **Historical isolated candidate:** `mcp==2.0.0`, `mcp-types==2.0.0`, `httpx2==2.5.0`; current release verification uses SDK `2.3.0`.
 - **Historical wire policy:** the earlier migration retained named legacy `mcp==1.26.0` / `2025-11-25`. The current 3.x policy above supersedes it and excludes that legacy path.
@@ -44,6 +44,7 @@ MCP SDK v3 is outside the historical SDK baseline; the Scribe package major vers
 
 | Core (`scribe-mcp`) | Status | Historical change or current target |
 | --- | --- | --- |
+| `3.3.89` | Development candidate | Integrates the reviewed 2.15.42 repair: a `manage_docs` apply writes the previewed bytes, and only to the previewed file. |
 | `3.3.88` | Development candidate | Adds the fair background-queue scheduler as a source component; no server path uses it yet. |
 | `3.3.87` | Development candidate | Adds the registered-project resolver as a source component; no tool uses it yet. |
 | `3.3.86` | Development candidate | Repository discovery ignores private workspace markers; package and live acceptance remain pending. |

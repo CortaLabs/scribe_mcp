@@ -582,7 +582,7 @@ async def render_review_report_template(
         final_decision = prepared_metadata.get("final_decision", overall_decision)
         return f"""# Review Report: {stage.replace('_', ' ').title()} Stage
 
-**Review Date:** {_current_timestamp()}
+**Review Date:** {prepared_metadata.get("timestamp") or _current_timestamp()}
 **Reviewer:** {agent_id}
 **Project:** {project.get('name')}
 **Stage:** {stage}
@@ -642,7 +642,7 @@ async def render_agent_report_card_template(
         return f"""# Agent Performance Report Card
 
 **Agent:** {agent_name}
-**Review Date:** {_current_timestamp()}
+**Review Date:** {prepared_metadata.get("timestamp") or _current_timestamp()}
 **Reviewer:** {agent_id}
 **Project:** {project.get('name')}
 **Stage:** {stage}

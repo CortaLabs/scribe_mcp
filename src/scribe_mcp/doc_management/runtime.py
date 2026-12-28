@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import inspect
 import json
@@ -18,10 +19,15 @@ from scribe_mcp.doc_management.apply_preview import (
     ApplyPreviewService,
 )
 from scribe_mcp.doc_management.manager import (
+    REFUSED_OTHER_PATH,
+    GenerationStamp,
     MutationLockTarget,
     _apply_doc_change_unlocked,
     apply_doc_change,
     resolve_registered_doc_key,
+    current_generation_stamp,
+    new_generation_stamp,
+    pinned_generation,
     _resolve_doc_path,
 )
 from scribe_mcp.doc_management.rehome_transaction import (
@@ -322,6 +328,9 @@ async def _attach_apply_preview_affordance(
                 "project": str(active_project.get("name") or ""),
                 "paths": [str(path) for path in paths],
             }
+        stamp = current_generation_stamp()
+        if stamp is not None:
+            target_binding["generation"] = stamp.as_payload()
         binding = ApplyPreviewBinding(
             principal_id=scope["principal_id"],
             session_id=scope["session_id"],
@@ -470,7 +479,16 @@ class _RuntimeRetainedIntentExecutor:
             rehome_binding = RehomeCompositeBinding.from_storage_payload(
                 target_binding["rehome"]
             )
-        return await self._execute(dict(normalized_intent), fence, rehome_binding)
+        generation = (
+            target_binding.get("generation") if isinstance(target_binding, dict) else None
+        )
+        stamp = GenerationStamp.from_payload(generation) if generation else None
+        if stamp and rehome_binding is None:
+            stamp.bound_path = target_binding["paths"][-1]
+        with pinned_generation(stamp):
+            result = await self._execute(dict(normalized_intent), fence, rehome_binding)
+        # Whatever the action made of the refusal, nothing was written.
+        return dict(REFUSED_OTHER_PATH) if stamp and stamp.refused else result
 
 
 def _normalized_manage_docs_intent(
@@ -3163,6 +3181,23 @@ async def _resolve_case_report_registered_key(
     )
 
 
+def _fix_generated_values_for_preview(
+    handler: Callable[..., Awaitable[Dict[str, Any]]],
+) -> Callable[..., Awaitable[Dict[str, Any]]]:
+    """Give every preview one set of generated values for its receipt to retain."""
+
+    @functools.wraps(handler)
+    async def _handle(**kwargs: Any) -> Dict[str, Any]:
+        stamp = None
+        if kwargs.get("dry_run") and current_generation_stamp() is None:
+            stamp = new_generation_stamp()
+        with pinned_generation(stamp):
+            return await handler(**kwargs)
+
+    return _handle
+
+
+@_fix_generated_values_for_preview
 async def handle_manage_docs_request(
     *,
     action: str,
@@ -3907,6 +3942,7 @@ async def handle_manage_docs_request(
         if "line_reference" not in metadata_mapping:
             metadata_mapping["line_reference"] = "file"
 
+    requested_action = action
     action, create_response = await create_actions.normalize_or_handle_create_action(
         action=action,
         metadata=metadata_mapping,
@@ -3922,6 +3958,10 @@ async def handle_manage_docs_request(
         handle_special_document_creation=handle_special_document_creation,
         deprecation_warning=deprecation_warning,
     )
+    stamp = current_generation_stamp()
+    if create_response is None and stamp and stamp.bound_path and requested_action == "create":
+        # A create receipt only ever comes from a special handler.
+        return helper.apply_context_payload(dict(REFUSED_OTHER_PATH), context)
     if create_response is not None:
         enriched_create = _attach_manage_docs_project_context(create_response, context=context)
         if isinstance(enriched_create, dict) and enriched_create.get("ok"):

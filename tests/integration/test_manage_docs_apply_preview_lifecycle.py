@@ -6,8 +6,10 @@ import asyncio
 import hashlib
 import json
 import logging
+import sqlite3
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,6 +19,7 @@ import pytest
 from scribe_mcp import server as server_module
 from scribe_mcp.config.repo_config import RepoConfig
 from scribe_mcp.doc_management import runtime
+from scribe_mcp.doc_management.actions import create as create_actions
 from scribe_mcp.doc_management.apply_preview import (
     ApplyPreviewBinding,
     ApplyPreviewService,
@@ -34,6 +37,7 @@ from scribe_mcp.shared.tool_runtime import execute_tool_call
 from scribe_mcp.state import StateManager
 from scribe_mcp.state.agent_manager import AgentContextManager
 from scribe_mcp.storage.sqlite import SQLiteStorage
+from scribe_mcp.template_engine import Jinja2TemplateEngine, TemplateEngineError
 from scribe_mcp.tools.manage_docs import manage_docs
 
 
@@ -953,3 +957,634 @@ async def test_composite_rehome_preserve_target_keeps_digest_and_replays_once(
     assert stopped["recovery_state"] == "OTHER"
     assert "original receipt" in stopped["remedy"]
     assert operation_called is False
+
+
+# --- Generated values are fixed at preview and reused by the apply -----------
+
+_FRONTMATTER_DOC = """---
+id: lifecycle-doc
+title: Lifecycle Doc
+doc_name: {doc}
+status: draft
+created_by: author
+maintained_by: author
+last_updated: 2025-01-01 00:00:00 UTC
+---
+# Lifecycle Doc
+
+<!-- ID: alpha -->
+## Alpha
+
+before-value
+- [ ] ship it <!-- ID: item_one -->
+"""
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    def advance(self) -> None:
+        self.now += timedelta(seconds=5)
+
+
+# Every module that reads the clock while a document is generated.
+_CLOCK_MODULES = (
+    "scribe_mcp.utils.time",
+    "scribe_mcp.template_engine.engine",
+    "scribe_mcp.doc_management.special_create",
+    "scribe_mcp.doc_management.special_indexes",
+    "scribe_mcp.doc_management.naming",
+)
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    fake = _Clock()
+
+    class _ClockedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fake.now.astimezone(tz) if tz else fake.now.replace(tzinfo=None)
+
+    for module in _CLOCK_MODULES:
+        # raising=False: a module need not import the name at all.
+        monkeypatch.setattr(f"{module}.datetime", _ClockedDatetime, raising=False)
+    return fake
+
+
+async def _register_document(
+    storage: SQLiteStorage, project: dict[str, object], doc: str, *, frontmatter: bool
+) -> Path:
+    path = Path(str(project["docs_dir"])) / f"{doc.upper()}.md"
+    text = _FRONTMATTER_DOC.format(doc=doc)
+    if not frontmatter:
+        text = "# Plain\n\nbefore-value\n"
+    path.write_text(text, encoding="utf-8")
+    project["docs"][doc] = str(path)
+    await storage.update_project_docs(
+        str(project["name"]),
+        json.dumps(project["docs"]),
+        repo_root=str(project["root"]),
+    )
+    return path
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+async def _stored_record(storage: SQLiteStorage, receipt: str):
+    record = await storage.fetch_apply_preview_receipt(
+        hashlib.sha256(receipt.encode("ascii")).hexdigest()
+    )
+    assert record is not None
+    return record
+
+
+async def _apply(receipt: str, agent: str) -> dict[str, object]:
+    return await manage_docs(
+        action="apply_preview", metadata={"receipt": receipt}, agent=agent
+    )
+
+
+def _mutation(case: str, path: Path) -> tuple[dict[str, object], str]:
+    """Return the public arguments for one action and the text it must add."""
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    target = lines.index("before-value") + 1
+    if case == "append":
+        return {"action": "append", "content": "appended-line"}, "appended-line"
+    if case == "append_template_time":
+        return (
+            {"action": "append", "content": "at {{ timestamp }}|{{ utcnow }}|{{ date_utc }}"},
+            "at 2026-01-01 12:00:00 UTC|2026-01-01T12:00:00+00:00|2026-01-01 12:00:00 UTC",
+        )
+    if case == "replace_section":
+        return (
+            {"action": "replace_section", "section": "alpha", "content": "## Alpha\n\nsection-new\n"},
+            "section-new",
+        )
+    if case == "apply_patch":
+        patch_text = (
+            "--- before\n+++ after\n@@ -4,3 +4,3 @@\n ## Alpha\n \n"
+            "-before-value\n+patched-value\n"
+        )
+        return {"action": "apply_patch", "patch": patch_text}, "patched-value"
+    if case == "replace_range":
+        return (
+            {"action": "replace_range", "content": "ranged-value", "start_line": target, "end_line": target},
+            "ranged-value",
+        )
+    if case == "replace_text":
+        return (
+            {"action": "replace_text", "metadata": {"find": "before-value", "replace": "text-new"}},
+            "text-new",
+        )
+    if case == "status_update":
+        return (
+            {"action": "status_update", "section": "item_one", "metadata": {"status": "done"}},
+            "- [x] ship it",
+        )
+    assert case == "frontmatter_update"
+    return (
+        {"action": "frontmatter_update", "metadata": {"frontmatter": {"summary": "new-summary"}}},
+        "new-summary",
+    )
+
+
+@pytest.mark.parametrize(
+    ("case", "frontmatter"),
+    [
+        ("append", True),
+        ("append", False),
+        ("append_template_time", True),
+        ("replace_section", True),
+        ("apply_patch", True),
+        ("replace_range", True),
+        ("replace_text", True),
+        ("status_update", True),
+        ("frontmatter_update", True),
+    ],
+)
+async def test_apply_in_a_later_second_writes_exactly_the_preview(
+    tmp_path: Path, test_agent: str, clock: _Clock, case: str, frontmatter: bool
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    doc = "checklist" if case == "status_update" else "notes"
+    try:
+        path = await _register_document(storage, project, doc, frontmatter=frontmatter)
+        arguments, expected_text = _mutation(case, path)
+        with _isolated_runtime(state_manager, storage, project, execution):
+            identity = {"name": "actor-at-preview"}
+
+            async def _agent_id() -> str:
+                return identity["name"]
+
+            server_module.get_agent_identity = lambda: SimpleNamespace(
+                get_or_create_agent_id=_agent_id
+            )
+            preview = await manage_docs(
+                doc=doc, dry_run=True, agent=test_agent, **arguments
+            )
+            assert "apply" in preview, preview
+            assert "generation" not in json.dumps(preview["apply"])
+            receipt = preview["apply"]["receipt"]
+            record = await _stored_record(storage, receipt)
+            predicted = json.loads(record.predicted_after_json)["paths"][-1]["sha256"]
+
+            clock.advance()
+            identity["name"] = "actor-at-apply"
+            applied = await _apply(receipt, test_agent)
+            written = path.read_text(encoding="utf-8")
+            stat_after_apply = path.stat().st_mtime_ns
+            replayed = await _apply(receipt, test_agent)
+
+        assert expected_text in written
+        assert applied["code"] == "APPLY_RECEIPT_APPLIED", applied
+        assert _sha(path) == predicted
+        assert replayed["code"] == "APPLY_RECEIPT_REPLAYED"
+        assert path.stat().st_mtime_ns == stat_after_apply
+        assert path.read_text(encoding="utf-8") == written
+        if frontmatter:
+            assert "2026-01-01 12:00:00 UTC" in written
+            assert "2026-01-01 12:00:05 UTC" not in written
+            assert "actor-at-preview" in written
+            assert "actor-at-apply" not in written
+    finally:
+        await storage.close()
+
+
+async def test_edit_without_receipt_uses_the_current_time_and_ignores_caller_values(
+    tmp_path: Path, test_agent: str, clock: _Clock
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    try:
+        path = await _register_document(storage, project, "notes", frontmatter=True)
+        with _isolated_runtime(state_manager, storage, project, execution):
+            preview = await manage_docs(
+                action="append", doc="notes", content="one", dry_run=True, agent=test_agent
+            )
+            await _apply(preview["apply"]["receipt"], test_agent)
+            clock.advance()
+            await manage_docs(
+                action="append",
+                doc="notes",
+                content="two",
+                metadata={"generation": {"at": "1999-01-01T00:00:00+00:00"}},
+                dry_run=False,
+                agent=test_agent,
+            )
+
+        written = path.read_text(encoding="utf-8")
+        assert "2026-01-01 12:00:05 UTC" in written
+        assert "1999-01-01" not in written
+    finally:
+        await storage.close()
+
+
+async def _downgrade_to_version_one(storage: SQLiteStorage, receipt: str) -> None:
+    """Make a stored receipt look like one issued without a stored time."""
+
+    record = await _stored_record(storage, receipt)
+    binding = json.loads(record.target_binding_json)
+    binding["target"].pop("generation", None)
+    with sqlite3.connect(storage._path) as connection:  # noqa: SLF001
+        connection.execute(
+            "UPDATE apply_preview_receipts SET receipt_version = 1, "
+            "target_binding_json = ? WHERE token_sha256 = ?",
+            (json.dumps(binding), record.token_sha256),
+        )
+
+
+async def test_version_one_document_receipt_is_refused_before_any_write(
+    tmp_path: Path, test_agent: str, clock: _Clock
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    try:
+        path = await _register_document(storage, project, "notes", frontmatter=True)
+        before = path.read_bytes()
+        with _isolated_runtime(state_manager, storage, project, execution):
+            preview = await manage_docs(
+                action="append", doc="notes", content="old", dry_run=True, agent=test_agent
+            )
+            receipt = preview["apply"]["receipt"]
+            assert (await _stored_record(storage, receipt)).receipt_version == 2
+            await _downgrade_to_version_one(storage, receipt)
+            clock.advance()
+            refused = await _apply(receipt, test_agent)
+            replayed = await _apply(receipt, test_agent)
+
+        assert path.read_bytes() == before
+        assert refused["code"] == "APPLY_RECEIPT_INVALID", refused
+        assert "new preview" in refused["error"]
+        assert replayed["code"] == "APPLY_RECEIPT_INVALID"
+        assert replayed["error"] == refused["error"]
+    finally:
+        await storage.close()
+
+
+async def test_version_one_rehome_receipt_still_applies(
+    tmp_path: Path, test_agent: str
+) -> None:
+    project, architecture, storage, state_manager, execution = await _lifecycle_setup(
+        tmp_path
+    )
+    try:
+        with _isolated_runtime(state_manager, storage, project, execution):
+            preview = await manage_docs(
+                action="rehome_doc",
+                doc="architecture",
+                metadata={
+                    "target_project": "lifecycle",
+                    "target_relative_path": "archive/ARCHITECTURE_GUIDE.md",
+                },
+                dry_run=True,
+                agent=test_agent,
+            )
+            receipt = preview["apply"]["receipt"]
+            await _downgrade_to_version_one(storage, receipt)
+            applied = await _apply(receipt, test_agent)
+
+        assert applied["code"] == "APPLY_RECEIPT_APPLIED", applied
+        assert not architecture.exists()
+    finally:
+        await storage.close()
+
+
+# --- create writes the previewed file at the previewed path -------------------
+
+_CREATE_CASES = {
+    "research": {"doc_name": "boundary_study", "metadata": {"doc_type": "research"}},
+    "bug": {"metadata": {"doc_type": "bug", "category": "logic"}},
+    "security": {"metadata": {"doc_type": "security", "category": "auth"}},
+    "review": {"metadata": {"doc_type": "review", "stage": "phase_one"}},
+    "agent_card": {
+        "metadata": {"doc_type": "agent_card", "agent_name": "carded", "stage": "phase_one"}
+    },
+}
+
+
+def _documents(root: Path) -> set[Path]:
+    """Every markdown document in the repo apart from maintained indexes and logs."""
+
+    return {
+        path.resolve()
+        for path in root.rglob("*.md")
+        if "INDEX" not in path.name
+        and path.name not in {"PROGRESS_LOG.md", "DOC_LOG.md"}
+    }
+
+
+@pytest.mark.parametrize("case", sorted(_CREATE_CASES))
+async def test_create_applied_on_the_next_day_writes_the_previewed_file(
+    tmp_path: Path, test_agent: str, clock: _Clock, case: str
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    root = Path(str(project["root"]))
+    clock.now = datetime(2026, 1, 1, 23, 59, 50, tzinfo=timezone.utc)
+    try:
+        with _isolated_runtime(state_manager, storage, project, execution):
+            preview = await manage_docs(
+                action="create",
+                dry_run=True,
+                agent=test_agent,
+                **json.loads(json.dumps(_CREATE_CASES[case])),
+            )
+            assert "apply" in preview, preview
+            receipt = preview["apply"]["receipt"]
+            record = await _stored_record(storage, receipt)
+            predicted = json.loads(record.predicted_after_json)["paths"][-1]
+            before = _documents(root)
+
+            clock.now += timedelta(seconds=90)
+            applied = await _apply(receipt, test_agent)
+            new_documents = _documents(root) - before
+            replayed = await _apply(receipt, test_agent)
+
+        target = Path(predicted["path"])
+        assert applied["code"] == "APPLY_RECEIPT_APPLIED", applied
+        assert new_documents == {target}
+        assert _sha(target) == predicted["sha256"]
+        assert "2026-01-02" not in target.read_text(encoding="utf-8")
+        assert "2026-01-02" not in str(target)
+        assert replayed["code"] == "APPLY_RECEIPT_REPLAYED"
+        assert _documents(root) - before == {target}
+    finally:
+        await storage.close()
+
+
+async def test_create_without_receipt_uses_the_current_time(
+    tmp_path: Path, test_agent: str, clock: _Clock
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    clock.now = datetime(2026, 3, 4, 5, 6, 7, tzinfo=timezone.utc)
+    try:
+        with _isolated_runtime(state_manager, storage, project, execution):
+            created = await manage_docs(
+                action="create",
+                metadata={"doc_type": "review", "stage": "phase_one"},
+                dry_run=False,
+                agent=test_agent,
+            )
+
+        path = Path(created["path"])
+        assert path.name == "REVIEW_REPORT_phase_one_2026-03-04_0506.md"
+        assert "2026-03-04 05:06:07 UTC" in path.read_text(encoding="utf-8")
+    finally:
+        await storage.close()
+
+
+# --- create never writes anywhere but the previewed path ---------------------
+
+
+def _interrupt(storage: SQLiteStorage) -> None:
+    """Leave receipts as an attempt that stopped before finalizing: lease expired."""
+
+    with sqlite3.connect(storage._path) as connection:  # noqa: SLF001
+        connection.execute(
+            "UPDATE apply_preview_receipts SET state = 'applying', "
+            "terminal_result_code = NULL, terminal_result_json = NULL, "
+            "terminal_at = NULL, "
+            "apply_lease_expires_at = '2000-01-01T00:00:00+00:00'"
+        )
+
+
+async def _preview_create(
+    storage: SQLiteStorage, agent: str, **arguments: object
+) -> tuple[str, dict[str, object]]:
+    preview = await manage_docs(action="create", dry_run=True, agent=agent, **arguments)
+    assert "apply" in preview, preview
+    receipt = preview["apply"]["receipt"]
+    record = await _stored_record(storage, receipt)
+    return receipt, json.loads(record.predicted_after_json)["paths"][-1]
+
+
+async def test_research_name_without_usable_characters_is_fixed_at_preview(
+    tmp_path: Path, test_agent: str, clock: _Clock
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    root = Path(str(project["root"]))
+    try:
+        with _isolated_runtime(state_manager, storage, project, execution):
+            receipt, predicted = await _preview_create(
+                storage, test_agent, doc_name="!!!", metadata={"doc_type": "research"}
+            )
+            before = _documents(root)
+            clock.advance()
+            applied = await _apply(receipt, test_agent)
+
+            target = Path(predicted["path"])
+            assert applied["code"] == "APPLY_RECEIPT_APPLIED", applied
+            assert _documents(root) - before == {target}
+            assert _sha(target) == predicted["sha256"]
+
+    finally:
+        await storage.close()
+
+
+async def test_retry_after_an_expired_lease_writes_no_second_document(
+    tmp_path: Path, test_agent: str, clock: _Clock
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    root = Path(str(project["root"]))
+    try:
+        with _isolated_runtime(state_manager, storage, project, execution):
+            receipt, _ = await _preview_create(
+                storage, test_agent, doc_name="!!!", metadata={"doc_type": "research"}
+            )
+            before = _documents(root)
+            clock.advance()
+            first = await _apply(receipt, test_agent)
+            _interrupt(storage)
+            clock.advance()
+            again = await _apply(receipt, test_agent)
+
+        assert len(_documents(root) - before) == 1, (first, again)
+        assert again["code"] == "APPLY_RECEIPT_REPLAYED", again
+    finally:
+        await storage.close()
+
+
+@pytest.mark.parametrize("divergence", ["file_name", "handler"])
+async def test_create_refuses_a_path_other_than_the_previewed_one(
+    tmp_path: Path,
+    test_agent: str,
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    divergence: str,
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    root = Path(str(project["root"]))
+    try:
+        with _isolated_runtime(state_manager, storage, project, execution):
+            receipt, _ = await _preview_create(
+                storage, test_agent, doc_name="study", metadata={"doc_type": "research"}
+            )
+            before = _documents(root)
+            if divergence == "file_name":
+                monkeypatch.setattr(
+                    "scribe_mcp.doc_management.special_create._normalize_research_doc_name",
+                    lambda *args, **kwargs: "elsewhere",
+                )
+            else:
+                monkeypatch.setitem(
+                    create_actions._CREATE_DOC_TYPE_ACTIONS,  # noqa: SLF001
+                    "research",
+                    "create_doc",
+                )
+            first = await _apply(receipt, test_agent)
+            assert first["code"] == "APPLY_RECEIPT_TARGET_DRIFT", first
+            assert "error" not in first
+            assert _documents(root) == before
+
+            _interrupt(storage)
+            retried = await _apply(receipt, test_agent)
+
+        assert retried["code"] == "APPLY_RECEIPT_TARGET_DRIFT", retried
+        assert "may have been changed" in retried["error"]
+        assert _documents(root) == before
+    finally:
+        await storage.close()
+
+
+@pytest.mark.parametrize("case", ["agent_card", "review"])
+async def test_fallback_text_for_a_broken_template_uses_the_preview_time(
+    tmp_path: Path,
+    test_agent: str,
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    def _broken(self, template_name, metadata=None):
+        raise TemplateEngineError("broken template")
+
+    monkeypatch.setattr(Jinja2TemplateEngine, "render_template", _broken)
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    clock.now = datetime(2026, 1, 1, 23, 59, 50, tzinfo=timezone.utc)
+    try:
+        with _isolated_runtime(state_manager, storage, project, execution):
+            receipt, predicted = await _preview_create(
+                storage, test_agent, **json.loads(json.dumps(_CREATE_CASES[case]))
+            )
+            clock.now += timedelta(seconds=90)
+            applied = await _apply(receipt, test_agent)
+
+        target = Path(predicted["path"])
+        assert applied["code"] == "APPLY_RECEIPT_APPLIED", applied
+        assert _sha(target) == predicted["sha256"]
+        assert "**Review Date:** 2026-01-01 23:59:50 UTC" in target.read_text(
+            encoding="utf-8"
+        )
+    finally:
+        await storage.close()
+
+
+async def test_project_time_variables_win_in_direct_write_preview_and_apply(
+    tmp_path: Path, test_agent: str, clock: _Clock
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    variables = Path(str(project["root"])) / ".scribe" / "variables.json"
+    variables.write_text(
+        json.dumps({"utcnow": "project-utcnow", "date_utc": "project-date"}),
+        encoding="utf-8",
+    )
+    expected = "project-utcnow|project-date"
+    content = "{{ utcnow }}|{{ date_utc }}"
+    try:
+        path = await _register_document(storage, project, "notes", frontmatter=True)
+        with _isolated_runtime(state_manager, storage, project, execution):
+            await manage_docs(
+                action="append", doc="notes", content=content, agent=test_agent
+            )
+            assert path.read_text(encoding="utf-8").count(expected) == 1
+            preview = await manage_docs(
+                action="append",
+                doc="notes",
+                content=content,
+                dry_run=True,
+                agent=test_agent,
+            )
+            clock.advance()
+            applied = await _apply(preview["apply"]["receipt"], test_agent)
+
+        assert applied["code"] == "APPLY_RECEIPT_APPLIED", applied
+        assert path.read_text(encoding="utf-8").count(expected) == 2
+    finally:
+        await storage.close()
+
+
+async def test_create_keeps_uppercase_time_variables_and_caller_values(
+    tmp_path: Path, test_agent: str, clock: _Clock
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    templates = Path(str(project["root"])) / ".scribe" / "templates" / "documents"
+    templates.mkdir(parents=True)
+    (templates / "RESEARCH_REPORT_TEMPLATE.md").write_text(
+        "# Times\n\n{{ TIMESTAMP }}|{{ UTCNOW }}|{{ DATE_UTC }}\n"
+        "{{ date_utc }}\n",
+        encoding="utf-8",
+    )
+    clock.now = datetime(2026, 1, 1, 23, 59, 50, tzinfo=timezone.utc)
+    try:
+        with _isolated_runtime(state_manager, storage, project, execution):
+            receipt, predicted = await _preview_create(
+                storage,
+                test_agent,
+                doc_name="times",
+                metadata={"doc_type": "research", "date_utc": "caller-date"},
+            )
+            clock.now += timedelta(seconds=90)
+            applied = await _apply(receipt, test_agent)
+
+        target = Path(predicted["path"])
+        assert applied["code"] == "APPLY_RECEIPT_APPLIED", applied
+        assert _sha(target) == predicted["sha256"]
+        written = target.read_text(encoding="utf-8")
+        assert (
+            "2026-01-01 23:59:50 UTC|2026-01-01T23:59:50+00:00|caller-date" in written
+        )
+    finally:
+        await storage.close()
+
+
+# --- an edit apply writes only the previewed file -----------------------------
+
+
+@pytest.mark.parametrize("case", ["append", "replace_section", "status_update"])
+async def test_edit_refuses_when_the_name_points_to_another_file(
+    tmp_path: Path, test_agent: str, clock: _Clock, case: str
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    doc = "checklist" if case == "status_update" else "notes"
+    try:
+        previewed = await _register_document(storage, project, doc, frontmatter=True)
+        other = previewed.with_name("OTHER.md")
+        other.write_bytes(previewed.read_bytes())
+        before = previewed.read_bytes()
+        arguments, _ = _mutation(case, previewed)
+        with _isolated_runtime(state_manager, storage, project, execution):
+            preview = await manage_docs(
+                doc=doc, dry_run=True, agent=test_agent, **arguments
+            )
+            receipt = preview["apply"]["receipt"]
+            project["docs"][doc] = str(other)
+            await storage.update_project_docs(
+                str(project["name"]),
+                json.dumps(project["docs"]),
+                repo_root=str(project["root"]),
+            )
+            clock.advance()
+            first = await _apply(receipt, test_agent)
+            after_first = (previewed.read_bytes(), other.read_bytes())
+            _interrupt(storage)
+            retried = await _apply(receipt, test_agent)
+
+        assert first["code"] == "APPLY_RECEIPT_TARGET_DRIFT", first
+        assert "error" not in first
+        assert after_first == (before, before)
+        assert retried["code"] == "APPLY_RECEIPT_TARGET_DRIFT", retried
+        assert "may have been changed" in retried["error"]
+        assert (previewed.read_bytes(), other.read_bytes()) == (before, before)
+    finally:
+        await storage.close()

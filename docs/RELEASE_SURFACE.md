@@ -1,9 +1,11 @@
 # Release Surface
 
 Updated: **2026-12-27**
-Applies to: **v3.3.88 development candidate; default projection, integration and fleet acceptance pending**
+Applies to: **v3.3.89 development candidate; default projection, integration and fleet acceptance pending**
 
 ## Development candidate
+
+The 3.3.89 checkpoint integrates the reviewed 2.15.42 repair. A `manage_docs` apply writes the values its preview was made with, so the applied file has exactly the predicted bytes, and it writes only the file bound in the receipt. Another path is refused before the first write. After a possible write the result says that the document may have been changed and must be read before a retry. Receipts now have version 2; version 1 receipts for a document write are refused with a request for a new preview. Package and live verification remain pending.
 
 The 3.3.88 checkpoint adds the scheduler for the background queue. Control, durable and heavy work, and the projects within each lane, take turns by configured quantum and weight. Blocked work keeps its place, project limits and reserved slots are applied before every choice, and the starvation counter never reports a wait that did not happen, apart from the duration of one store read. A project with large jobs that its own limit blocks at every decision at which its lane could pay can still wait without end. The scheduler expects one instance per store, one clock shared with the store, leases longer than the handler, and claims that are not cancelled while in flight. No server path uses it yet, so runtime behavior is unchanged. Behavioral, truth, quality and security reviews passed at source level on SQLite; PostgreSQL, the worker and the service remain open.
 
