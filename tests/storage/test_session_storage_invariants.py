@@ -609,6 +609,43 @@ async def test_postgres_binding_waits_for_a_deletion_of_the_target(bound: _Bound
 @pytest.mark.integration
 @pytest.mark.postgres
 @pytest.mark.asyncio
+async def test_postgres_binding_repeated_bind_can_deadlock_with_deletion_of_the_target(
+    bound: _Bound,
+) -> None:
+    """Known limit of the lock order: PostgreSQL aborts one of the two sides."""
+    store, sid = bound.storage, bound.sid
+    record = await store.set_session_project(sid, bound.alpha.project_key)
+
+    async with bound.connection() as deleter, bound.connection() as probe:
+        transaction = deleter.transaction()
+        await transaction.start()
+        await deleter.execute(
+            "DELETE FROM scribe_projects WHERE project_key = $1;", bound.alpha.project_key)
+        call = asyncio.create_task(store.set_session_project(sid, bound.alpha.project_key, 1))
+        await _wait_for_blocked(probe, 1, [call])
+        try:
+            # What project deletion does next: change the rows bound to the project.
+            await deleter.execute(
+                "UPDATE session_projects SET project_name = NULL WHERE session_id = $1;", sid)
+        except asyncpg.DeadlockDetectedError:
+            await transaction.rollback()
+            deleted = False
+        else:
+            await transaction.commit()
+            deleted = True
+        (outcome,) = await asyncio.gather(call, return_exceptions=True)
+
+    if deleted:  # the bind was aborted: the caller sees the raw PostgreSQL error
+        assert isinstance(outcome, asyncpg.DeadlockDetectedError), outcome
+        assert sid not in str(outcome)
+        _assert_tombstone(await bound.row(), 2)
+    else:  # the deletion was aborted: the repeated bind stays a no-op
+        assert outcome == record
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.asyncio
 async def test_postgres_binding_remote_shape_works_through_the_rest_route(
     bound: _Bound, monkeypatch: pytest.MonkeyPatch
 ) -> None:
