@@ -1906,25 +1906,135 @@ class PostgresStorage(StorageBackend):
         )
         return str(value) if value else None
 
-    async def set_session_project(self, session_id: str, project_name: Optional[str]) -> None:
-        exists = await self._fetchval(
-            "SELECT 1 FROM scribe_sessions WHERE session_id = $1;",
+    async def set_session_project(
+        self,
+        session_id: str,
+        project_key: str,
+        expected_generation: int | None = None,
+    ) -> SessionBindingRecordV2:
+        await self._ensure_schema()
+        await self._ensure_repo_scoped_project_identity()  # as every lookup by key
+        schema = self._schema_name  # Validated by PostgresPoolConfig.
+        pool = await self._ensure_pool()
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                current = await self._lock_session_binding(conn, session_id, expected_generation)
+                targets = await conn.fetch(
+                    f'SELECT name, repo_root FROM "{schema}".scribe_projects '
+                    "WHERE project_key = $1 FOR SHARE;",
+                    project_key,
+                )
+                if len(targets) != 1:
+                    raise ConflictError("Cannot bind session: unknown project_key")
+                target = targets[0]
+                wanted = ("resolved", project_key, target["name"])
+
+                if current is not None and self._binding_identity(current) == wanted:
+                    return self._binding_record(session_id, current, target["repo_root"])
+
+                # Own parameters in both statements, never EXCLUDED: the insert
+                # trigger may already have rewritten the proposed row.
+                if current is None:
+                    write = (
+                        f'INSERT INTO "{schema}".session_projects '
+                        "(session_id, project_name, project_key, updated_at) "
+                        "VALUES ($1, $2, $3, NOW());"
+                    )
+                else:
+                    write = (
+                        f'UPDATE "{schema}".session_projects '
+                        "SET project_name = $2, project_key = $3, updated_at = NOW() "
+                        "WHERE session_id = $1;"
+                    )
+                await conn.execute(write, session_id, target["name"], project_key)
+
+                # The classifier trigger decides what is stored and owns the generation.
+                stored = await self._read_session_binding(conn, session_id)
+                if stored is None or self._binding_identity(stored) != wanted:
+                    raise ConflictError("Cannot bind session: the requested project was not stored")
+                return self._binding_record(session_id, stored, target["repo_root"])
+
+    async def clear_session_project(
+        self,
+        session_id: str,
+        expected_generation: int | None = None,
+    ) -> None:
+        await self._ensure_schema()
+        schema = self._schema_name
+        pool = await self._ensure_pool()
+        cleared = ("unresolved", None, None)
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                current = await self._lock_session_binding(conn, session_id, expected_generation)
+                if current is None or (
+                    self._binding_identity(current) == cleared
+                    and current["binding_state_reason"] == "project_name_absent"
+                ):
+                    return
+                await conn.execute(
+                    f'UPDATE "{schema}".session_projects '
+                    "SET project_name = NULL, project_key = NULL, updated_at = NOW() "
+                    "WHERE session_id = $1;",
+                    session_id,
+                )
+                stored = await self._read_session_binding(conn, session_id)
+                if (
+                    stored is None
+                    or self._binding_identity(stored) != cleared
+                    or stored["binding_state_reason"] != "project_name_absent"
+                ):
+                    raise ConflictError("Cannot clear session binding: the row was not cleared")
+
+    async def _lock_session_binding(
+        self,
+        conn: asyncpg.Connection,
+        session_id: str,
+        expected_generation: int | None,
+    ) -> Optional[asyncpg.Record]:
+        """Lock the session row, then its binding row, and check the expectation.
+
+        The session lock serializes writers while no binding row exists yet. An
+        absent row compares as generation 0.
+        """
+        session = await conn.fetchval(
+            f'SELECT 1 FROM "{self._schema_name}".scribe_sessions '
+            "WHERE session_id = $1 FOR NO KEY UPDATE;",
             session_id,
         )
-        if not exists:
-            raise ConflictError(
-                f"Cannot bind project for unknown session_id={session_id!r}"
-            )
-        await self._execute(
-            """
-            INSERT INTO session_projects (session_id, project_name, updated_at)
-            VALUES ($1, $2, NOW())
-            ON CONFLICT(session_id) DO UPDATE SET
-                project_name = EXCLUDED.project_name,
-                updated_at = NOW();
-            """,
+        if session is None:
+            raise ConflictError("Cannot change the project binding: unknown session_id")
+        current = await self._read_session_binding(conn, session_id, lock=True)
+        generation = 0 if current is None else current["binding_generation"]
+        if expected_generation is not None and expected_generation != generation:
+            raise ConflictError("Cannot change the project binding: stale expected_generation")
+        return current
+
+    async def _read_session_binding(
+        self, conn: asyncpg.Connection, session_id: str, *, lock: bool = False
+    ) -> Optional[asyncpg.Record]:
+        return await conn.fetchrow(
+            "SELECT project_name, project_key, binding_generation, binding_state, "
+            "binding_state_reason, updated_at "
+            f'FROM "{self._schema_name}".session_projects WHERE session_id = $1'
+            f"{' FOR UPDATE' if lock else ''};",
             session_id,
-            project_name,
+        )
+
+    @staticmethod
+    def _binding_identity(row: asyncpg.Record) -> Tuple[str, Optional[str], Optional[str]]:
+        return row["binding_state"], row["project_key"], row["project_name"]
+
+    @staticmethod
+    def _binding_record(
+        session_id: str, row: asyncpg.Record, repo_root: str
+    ) -> SessionBindingRecordV2:
+        return SessionBindingRecordV2(
+            caller_session_key_hash=hashlib.sha256(session_id.encode()).hexdigest(),
+            project_key=row["project_key"],
+            project_name=row["project_name"],
+            canonical_repo_root=repo_root,
+            binding_generation=row["binding_generation"],
+            updated_at=row["updated_at"],
         )
 
     async def get_session_project(self, session_id: str) -> Optional[SessionBindingRecordV2]:
@@ -1940,14 +2050,7 @@ class PostgresStorage(StorageBackend):
         )
         if not row:
             return None
-        return SessionBindingRecordV2(
-            caller_session_key_hash=hashlib.sha256(session_id.encode()).hexdigest(),
-            project_key=row["project_key"],
-            project_name=row["project_name"],
-            canonical_repo_root=row["repo_root"],
-            binding_generation=row["binding_generation"],
-            updated_at=row["updated_at"],
-        )
+        return self._binding_record(session_id, row, row["repo_root"])
 
     async def get_session_by_transport(self, transport_session_id: str) -> Optional[Dict[str, Any]]:
         row = await self._fetchrow(
