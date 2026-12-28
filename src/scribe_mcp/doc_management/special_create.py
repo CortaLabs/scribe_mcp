@@ -24,8 +24,8 @@ from scribe_mcp.doc_management.naming import normalize_research_doc_name
 from scribe_mcp.doc_management.manager import (
     DocumentOperationError,
     REFUSED_OTHER_PATH,
-    current_generation_stamp,
     generated_at,
+    refuses_other_path,
     template_time_variables,
 )
 from scribe_mcp.tools.agent_project_utils import resolve_authoritative_write_scope
@@ -788,8 +788,7 @@ async def handle_special_document_creation(
         )
 
     # An apply writes only where its preview said it would.
-    stamp = current_generation_stamp()
-    if stamp and stamp.bound_path and str(target_path.resolve()) != stamp.bound_path:
+    if refuses_other_path(target_path):
         return helper.apply_context_payload(dict(REFUSED_OTHER_PATH), context)
 
     overwrite = bool(metadata.get("overwrite")) if isinstance(metadata, dict) else False

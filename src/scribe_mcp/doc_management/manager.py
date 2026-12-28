@@ -319,8 +319,9 @@ class GenerationStamp:
 
     at: datetime
     actor_id: Optional[str] = None
-    # Set during an apply of a create receipt: the only path it may write.
+    # Set during an apply of a document receipt: the only path it may write.
     bound_path: Optional[str] = None
+    refused: bool = False
 
     def as_payload(self) -> Dict[str, Optional[str]]:
         return {"at": self.at.isoformat(), "actor_id": self.actor_id}
@@ -335,12 +336,22 @@ _generation_stamp: ContextVar[Optional[GenerationStamp]] = ContextVar(
 )
 
 
-# A create apply that would write anywhere but the previewed path returns this.
+# An apply that would write anywhere but the previewed path returns this.
 REFUSED_OTHER_PATH: Mapping[str, object] = {
     "ok": False,
     "code": "APPLY_RECEIPT_TARGET_DRIFT",
     "refused_before_write": True,
 }
+
+
+def refuses_other_path(path: Path) -> bool:
+    """True, and remembered, when an apply would write a path it did not preview."""
+
+    stamp = _generation_stamp.get()
+    if stamp is None or stamp.bound_path is None or str(path.resolve()) == stamp.bound_path:
+        return False
+    stamp.refused = True
+    return True
 
 
 def new_generation_stamp() -> GenerationStamp:
@@ -615,6 +626,10 @@ async def _apply_doc_change_unlocked(
                     doc_logger.info("Auto-registered '%s' at %s", doc_name, doc_path)
                 else:
                     raise DocumentOperationError(f"DOC_NOT_FOUND: doc_name '{doc_name}' is not registered")
+        if refuses_other_path(doc_path):
+            raise DocumentOperationError(
+                "APPLY_RECEIPT_TARGET_DRIFT: the document is not the previewed file"
+            )
         await ensure_parent(doc_path, repo_root=repo_root)
 
         # Get original content and metadata

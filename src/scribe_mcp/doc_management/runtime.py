@@ -459,10 +459,12 @@ class _RuntimeRetainedIntentExecutor:
             target_binding.get("generation") if isinstance(target_binding, dict) else None
         )
         stamp = GenerationStamp.from_payload(generation) if generation else None
-        if stamp and target_binding.get("action") == "create":
+        if stamp and rehome_binding is None:
             stamp.bound_path = target_binding["paths"][-1]
         with pinned_generation(stamp):
-            return await self._execute(dict(normalized_intent), fence, rehome_binding)
+            result = await self._execute(dict(normalized_intent), fence, rehome_binding)
+        # Whatever the action made of the refusal, nothing was written.
+        return dict(REFUSED_OTHER_PATH) if stamp and stamp.refused else result
 
 
 def _normalized_manage_docs_intent(
@@ -3892,6 +3894,7 @@ async def handle_manage_docs_request(
         if "line_reference" not in metadata_mapping:
             metadata_mapping["line_reference"] = "file"
 
+    requested_action = action
     action, create_response = await create_actions.normalize_or_handle_create_action(
         action=action,
         metadata=metadata_mapping,
@@ -3908,7 +3911,7 @@ async def handle_manage_docs_request(
         deprecation_warning=deprecation_warning,
     )
     stamp = current_generation_stamp()
-    if create_response is None and stamp and stamp.bound_path:
+    if create_response is None and stamp and stamp.bound_path and requested_action == "create":
         # A create receipt only ever comes from a special handler.
         return helper.apply_context_payload(dict(REFUSED_OTHER_PATH), context)
     if create_response is not None:
