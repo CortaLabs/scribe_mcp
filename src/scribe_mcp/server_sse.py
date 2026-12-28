@@ -595,6 +595,7 @@ _LEGACY_OPERATION_ALLOWLIST: frozenset[str] = frozenset({
     "get_session_mode",
     "set_session_project",
     "get_session_project",
+    "clear_session_project",
     "get_session_by_transport",
     "upsert_agent_session",
     "upsert_agent_recent_project",
@@ -629,6 +630,7 @@ PUBLIC_RELEASE_DENIED_OPERATIONS: frozenset[str] = frozenset({
     "upsert_session",
     "set_session_mode",
     "set_session_project",
+    "clear_session_project",
     "get_or_create_agent_session",
     "end_session",
     "record_doc_change",
@@ -647,6 +649,13 @@ PUBLIC_RELEASE_ALLOWED_OPERATIONS: frozenset[str] = frozenset({
 
 # Backwards-compatible symbol used in existing tests/import sites.
 OPERATION_ALLOWLIST: frozenset[str] = _LEGACY_OPERATION_ALLOWLIST
+
+
+def _backend_error_text(operation: str, exc: Exception) -> str:
+    """Return the error text for a failed operation, naming an unimplemented one."""
+    if isinstance(exc, NotImplementedError) and not str(exc):
+        return f"Operation '{operation}' is not implemented by this backend"
+    return str(exc)
 
 
 def _is_public_release_transport() -> bool:
@@ -910,7 +919,7 @@ async def handle_backend_operation(request: Request) -> JSONResponse:
             return _stale_session_response(exc)
         except Exception as exc:
             return JSONResponse(
-                {"error": str(exc), "type": type(exc).__name__},
+                {"error": _backend_error_text(operation, exc), "type": type(exc).__name__},
                 status_code=500,
             )
     finally:
@@ -1032,7 +1041,9 @@ async def handle_batch(request: Request) -> JSONResponse:
                     }
                 )
             except Exception as exc:
-                results.append({"ok": False, "error": str(exc), "type": type(exc).__name__})
+                results.append(
+                    {"ok": False, "error": _backend_error_text(op_name, exc), "type": type(exc).__name__}
+                )
 
         return JSONResponse({"results": results})
     finally:
