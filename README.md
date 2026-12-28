@@ -45,7 +45,11 @@ Scribe turns that into a tighter loop:
 
 ## Maintenance candidate
 
-Maintenance candidate: `scribe-mcp 2.15.41` · Updated: `2026-11-02`
+Maintenance candidate: `scribe-mcp 2.15.42` · Updated: `2026-12-27`
+
+Applying a `manage_docs` preview now writes exactly the previewed bytes, also when the apply comes in a later second, and only to the previewed file. Before, a later apply of a document with frontmatter wrote the file and then reported `APPLY_RECEIPT_TARGET_DRIFT`, so a repeated call could duplicate text. If a write may have happened, the result now says so. Receipts issued by older versions for a document write are refused with a request for a new preview. Checked on SQLite; on PostgreSQL, previews still issue no apply receipts.
+
+### Retained 2.15.41 evidence
 
 Research quality checks now recognize the shipped template's unfilled bracket text and instruction lines, so a ready scaffold produces existing SCF blockers. Populated research, real dates, links, unchecked work and code examples remain valid. Targeted source checks pass; independent review, package verification, live adoption and publication remain pending. Detection covers the known template defaults, not arbitrary English drafting text.
 

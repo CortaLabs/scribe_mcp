@@ -1,7 +1,13 @@
 # Release Surface
 
-Updated: **2026-11-02**
-Applies to: **2.15.41 research-scaffold quality maintenance candidate**
+Updated: **2026-12-27**
+Applies to: **2.15.42 exact preview-apply maintenance candidate**
+
+## 2.15.42 source candidate
+
+A `manage_docs` apply writes the values its preview was made with: the time and acting agent are fixed at the preview, kept in the server-side receipt data and used again for frontmatter, template time variables, and names and paths of created documents. The check after the write is as strict as before. An apply writes only the file bound in the receipt; if the document name points to another file by then, it is refused before the first write with `APPLY_RECEIPT_TARGET_DRIFT`. After a possible write the result is `APPLY_RECEIPT_RECOVERY_REQUIRED` or carries the text that the document may have been changed and must be read before a retry. Receipts now have version 2: older servers refuse them, and version 1 receipts for a document write are refused with a request for a new preview. There is no schema change and no new public code; edits and creates without a receipt keep using the current time.
+
+Independent behavioral, security and quality reviews passed at source level. The 74 tests of the change pass on Linux with SQLite; 37 neighboring test paths give the same three failures as before the change, one from the PostgreSQL limit below and two that need a tokenizer download. Known limits: on PostgreSQL, previews still issue no apply receipts; if a document name is removed between preview and apply, the result warns of a possible change although nothing was written; a refused edit is still recorded in the document update log, as before. The full suite was not run. Package verification, live adoption and publication remain pending.
 
 ## 2.15.41 source candidate
 
