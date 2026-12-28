@@ -19,6 +19,7 @@ from scribe_mcp.doc_management.apply_preview import (
     ApplyPreviewService,
 )
 from scribe_mcp.doc_management.manager import (
+    REFUSED_OTHER_PATH,
     GenerationStamp,
     MutationLockTarget,
     _apply_doc_change_unlocked,
@@ -458,6 +459,8 @@ class _RuntimeRetainedIntentExecutor:
             target_binding.get("generation") if isinstance(target_binding, dict) else None
         )
         stamp = GenerationStamp.from_payload(generation) if generation else None
+        if stamp and target_binding.get("action") == "create":
+            stamp.bound_path = target_binding["paths"][-1]
         with pinned_generation(stamp):
             return await self._execute(dict(normalized_intent), fence, rehome_binding)
 
@@ -3904,6 +3907,10 @@ async def handle_manage_docs_request(
         handle_special_document_creation=handle_special_document_creation,
         deprecation_warning=deprecation_warning,
     )
+    stamp = current_generation_stamp()
+    if create_response is None and stamp and stamp.bound_path:
+        # A create receipt only ever comes from a special handler.
+        return helper.apply_context_payload(dict(REFUSED_OTHER_PATH), context)
     if create_response is not None:
         enriched_create = _attach_manage_docs_project_context(create_response, context=context)
         if isinstance(enriched_create, dict) and enriched_create.get("ok"):

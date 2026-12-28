@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Optional
 
@@ -22,6 +23,8 @@ from scribe_mcp.doc_management.intelligence_exports import _policy_digest
 from scribe_mcp.doc_management.naming import normalize_research_doc_name
 from scribe_mcp.doc_management.manager import (
     DocumentOperationError,
+    REFUSED_OTHER_PATH,
+    current_generation_stamp,
     generated_at,
     template_time_variables,
 )
@@ -169,8 +172,8 @@ def _project_docs_dir(project: Dict[str, Any], project_root: Path) -> Path:
     return project_root / ".scribe" / "docs" / "dev_plans" / project_slug
 
 
-def _normalize_research_doc_name(doc_name: str) -> str:
-    return normalize_research_doc_name(doc_name)
+def _normalize_research_doc_name(doc_name: str, now: Optional[datetime] = None) -> str:
+    return normalize_research_doc_name(doc_name, now)
 
 
 def _resolve_special_case_target(
@@ -518,7 +521,7 @@ async def handle_special_document_creation(
                 ),
                 context,
             )
-        safe_name = _normalize_research_doc_name(doc_name)
+        safe_name = _normalize_research_doc_name(doc_name, now)
 
         canonical_research_dir = docs_dir / "research"
         research_dir = canonical_research_dir
@@ -720,7 +723,7 @@ async def handle_special_document_creation(
 
     # Templates take their time from here; values the caller supplied still win.
     prepared_metadata = _build_special_metadata(
-        project, {**template_time_variables(), **metadata}, agent_id, extra_metadata
+        project, {**template_time_variables(project), **metadata}, agent_id, extra_metadata
     )
 
     rendered_content = _resolve_inline_special_content(content, metadata)
@@ -783,6 +786,11 @@ async def handle_special_document_creation(
             ),
             context,
         )
+
+    # An apply writes only where its preview said it would.
+    stamp = current_generation_stamp()
+    if stamp and stamp.bound_path and str(target_path.resolve()) != stamp.bound_path:
+        return helper.apply_context_payload(dict(REFUSED_OTHER_PATH), context)
 
     overwrite = bool(metadata.get("overwrite")) if isinstance(metadata, dict) else False
     if target_path.exists() and not overwrite:

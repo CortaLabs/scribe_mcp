@@ -319,6 +319,8 @@ class GenerationStamp:
 
     at: datetime
     actor_id: Optional[str] = None
+    # Set during an apply of a create receipt: the only path it may write.
+    bound_path: Optional[str] = None
 
     def as_payload(self) -> Dict[str, Optional[str]]:
         return {"at": self.at.isoformat(), "actor_id": self.actor_id}
@@ -331,6 +333,14 @@ class GenerationStamp:
 _generation_stamp: ContextVar[Optional[GenerationStamp]] = ContextVar(
     "scribe_generation_stamp", default=None
 )
+
+
+# A create apply that would write anywhere but the previewed path returns this.
+REFUSED_OTHER_PATH: Mapping[str, object] = {
+    "ok": False,
+    "code": "APPLY_RECEIPT_TARGET_DRIFT",
+    "refused_before_write": True,
+}
 
 
 def new_generation_stamp() -> GenerationStamp:
@@ -360,7 +370,7 @@ def generated_at() -> datetime:
     return stamp.at if stamp else utcnow()
 
 
-def template_time_variables() -> Dict[str, str]:
+def template_time_variables(project: Mapping[str, Any]) -> Dict[str, str]:
     """Time variables to hand a template so a pinned render does not read the clock."""
 
     stamp = _generation_stamp.get()
@@ -368,7 +378,17 @@ def template_time_variables() -> Dict[str, str]:
     text = now.strftime("%Y-%m-%d %H:%M:%S UTC")
     if stamp is None:
         return {"timestamp": text}
-    return {"timestamp": text, "utcnow": now.isoformat(), "date_utc": text}
+    from scribe_mcp.template_engine import Jinja2TemplateEngine
+
+    # .scribe/variables.json beats the engine clock in a direct write, so it
+    # must not be overridden here either.
+    custom = Jinja2TemplateEngine(
+        project_root=Path(project.get("root", "")),
+        project_name=project.get("name", ""),
+        security_mode="sandbox",
+    ).load_custom_variables()
+    pinned = {"utcnow": now.isoformat(), "date_utc": text}
+    return {"timestamp": text, **{k: v for k, v in pinned.items() if k not in custom}}
 
 
 def _derive_backup_family(
@@ -1754,7 +1774,7 @@ async def _render_content(
 
             # Add timestamp to metadata
             enhanced_metadata = metadata.copy() if metadata else {}
-            time_variables = template_time_variables()
+            time_variables = template_time_variables(project)
             enhanced_metadata["timestamp"] = time_variables.pop("timestamp")
             for key, value in time_variables.items():
                 enhanced_metadata.setdefault(key, value)
@@ -1790,7 +1810,7 @@ async def _render_content(
                     security_mode="sandbox",
                 )
                 enhanced_metadata = metadata.copy() if metadata else {}
-                for key, value in template_time_variables().items():
+                for key, value in template_time_variables(project).items():
                     enhanced_metadata.setdefault(key, value)
                 rendered_inline = engine.render_string(
                     normalized,

@@ -30,6 +30,10 @@ _MAY_HAVE_CHANGED = "The document may have been changed. Read it before retrying
 _NEW_PREVIEW_NEEDED = (
     "This receipt cannot be applied exactly. Nothing was written. Request a new preview."
 )
+_NEW_PREVIEW_AFTER_ATTEMPT = (
+    f"{_MAY_HAVE_CHANGED} This receipt cannot be applied exactly. Request a new preview."
+)
+_STORED_ERRORS = (_MAY_HAVE_CHANGED, _NEW_PREVIEW_NEEDED, _NEW_PREVIEW_AFTER_ATTEMPT)
 _DEFAULT_TTL_SECONDS = 600
 _HARD_MAX_TTL_SECONDS = 1800
 _DEFAULT_CLAIM_LEASE_SECONDS = 60
@@ -297,15 +301,16 @@ class ApplyPreviewService:
         try:
             record = await self._storage.fetch_apply_preview_receipt(token_sha256)
         except Exception:
-            return _public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE")
+            # Without the row, an earlier write cannot be ruled out.
+            return _with_warning(_public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE"))
         if record is None or record.token_sha256 != token_sha256:
-            return _public_result("APPLY_RECEIPT_INVALID")
-        if record.receipt_version not in _READABLE_RECEIPT_VERSIONS:
             return _public_result("APPLY_RECEIPT_INVALID")
         # An earlier attempt with this receipt may already have written.
         may_have_written = record.state in {"applying", "applied"} or (
-            self._stored_error(record) == _MAY_HAVE_CHANGED
+            self._stored_error(record) in (_MAY_HAVE_CHANGED, _NEW_PREVIEW_AFTER_ATTEMPT)
         )
+        if record.receipt_version not in _READABLE_RECEIPT_VERSIONS:
+            return self._unreadable(record, execution_context, may_have_written)
         if record.expires_at <= datetime.now(timezone.utc) and record.state not in {
             "applied",
             "failed_terminal",
@@ -323,7 +328,7 @@ class ApplyPreviewService:
             precondition = _decode_json_object(record.precondition_json)
             predicted_after = _decode_json_object(record.predicted_after_json)
         except (TypeError, ValueError, json.JSONDecodeError):
-            return _public_result("APPLY_RECEIPT_INVALID")
+            return self._unreadable(record, execution_context, may_have_written)
 
         preflight_code, expected_targets = await self._preflight(
             record=record,
@@ -408,9 +413,16 @@ class ApplyPreviewService:
                     and self._writes_generated_values(binding)
                 ):
                     return await self._finalize_failure(
-                        claimed, "APPLY_RECEIPT_INVALID", error=_NEW_PREVIEW_NEEDED
+                        claimed,
+                        "APPLY_RECEIPT_INVALID",
+                        may_have_written=may_have_written,
+                        error=(
+                            _NEW_PREVIEW_AFTER_ATTEMPT
+                            if may_have_written
+                            else _NEW_PREVIEW_NEEDED
+                        ),
                     )
-                may_have_written = True
+                written_before, may_have_written = may_have_written, True
                 execution_result = _json_object(
                     await executor.execute_retained_intent(
                         action=claimed.action,
@@ -427,7 +439,8 @@ class ApplyPreviewService:
                         code
                         if isinstance(code, str) and code.startswith("APPLY_RECEIPT_")
                         else "APPLY_RECEIPT_RECOVERY_REQUIRED",
-                        may_have_written=True,
+                        may_have_written=written_before
+                        or execution_result.get("refused_before_write") is not True,
                     )
                 observed_after = _json_object(
                     await executor.inspect_apply_preview_state(
@@ -552,7 +565,20 @@ class ApplyPreviewService:
         except (TypeError, ValueError):
             return None
         error = stored.get("error")
-        return error if error in (_MAY_HAVE_CHANGED, _NEW_PREVIEW_NEEDED) else None
+        return error if error in _STORED_ERRORS else None
+
+    def _unreadable(
+        self,
+        record: ApplyPreviewReceiptRecord,
+        execution_context: object,
+        may_have_written: bool,
+    ) -> dict[str, object]:
+        """Refuse a row this code cannot use, warning only its own scope."""
+
+        result = _public_result("APPLY_RECEIPT_INVALID")
+        if may_have_written and self._scope_matches(record, execution_context):
+            return _with_warning(result)
+        return result
 
     def _terminal_replay(self, record: ApplyPreviewReceiptRecord) -> dict[str, object]:
         if record.state == "applied":
@@ -593,10 +619,10 @@ class ApplyPreviewService:
         error: str | None = None,
     ) -> dict[str, object]:
         result = _public_result(code)
-        if may_have_written:
-            _with_warning(result)
-        elif error is not None:
+        if error is not None:
             result["error"] = error
+        elif may_have_written:
+            _with_warning(result)
         if code == "APPLY_RECEIPT_RECOVERY_REQUIRED":
             self._log_result(record, result)
             return result
