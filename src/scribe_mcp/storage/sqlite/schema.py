@@ -1350,8 +1350,12 @@ async def _execute_rebuild(
                     ) from rollback_exc
                 raise
 
-        with write_gate:
-            run_with_connection(_apply)
+        def _attempt() -> None:
+            with write_gate:
+                run_with_connection(_apply)
+
+        # A failed attempt is rolled back whole, so a locked database is retried.
+        internals._with_lock_retry(_attempt, query="SQLite schema rebuild", is_write=True)
 
     await asyncio.to_thread(_run)
 

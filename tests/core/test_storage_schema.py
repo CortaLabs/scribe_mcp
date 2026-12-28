@@ -16,6 +16,7 @@ import pytest
 from scribe_mcp.storage.postgres import schema as postgres_schema
 from scribe_mcp.storage.pool import SQLiteConnectionPool
 from scribe_mcp.storage.sqlite import SQLiteStorage
+from scribe_mcp.storage.sqlite import internals as sqlite_internals
 from scribe_mcp.storage.sqlite import schema as sqlite_schema
 from scribe_mcp.storage.models import compute_project_key, compute_repo_id
 
@@ -2745,3 +2746,35 @@ def test_sqlite_identity_upgrade_refuses_a_key_that_names_no_project(
     with pytest.raises(RuntimeError, match="Inconsistent canonical session project key"):
         _binding_setup(path)
     assert _sqlite_identity_snapshot(path) == before
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_binding_startup_repair_retries_a_locked_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another process holding the write lock delays the repair, not the start."""
+    path = tmp_path / "locked.db"
+    _binding_setup(path)
+    storage = SQLiteStorage(path)
+    # The repair runs in a worker thread, which is where the lock is released.
+    other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    released = []
+
+    def release(_seconds: float) -> None:
+        released.append(True)
+        other.execute("COMMIT")
+
+    other.execute("BEGIN IMMEDIATE")
+    monkeypatch.setattr(sqlite_internals.time, "sleep", release)
+    try:
+        asyncio.run(
+            sqlite_schema._execute_rebuild(
+                storage._execute_many, ["CREATE TABLE retry_probe (x INTEGER)"]
+            )
+        )
+    finally:
+        asyncio.run(storage.close())
+    assert released == [True]
+    assert other.execute("SELECT 1 FROM sqlite_master WHERE name = 'retry_probe'").fetchone()
