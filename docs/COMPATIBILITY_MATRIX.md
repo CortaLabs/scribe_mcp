@@ -1,7 +1,9 @@
 # Compatibility Matrix
 
 Updated: **2026-12-27**
-Release framing: **2.15.42 exact preview-apply maintenance candidate, retaining the MCP SDK v2 baseline**
+Release framing: **2.15.43 shared pg_trgm maintenance candidate, retaining the MCP SDK v2 baseline**
+
+`2.15.43` installs `pg_trgm` on PostgreSQL where every Scribe schema can use it, if the role may use `public`, so a second Scribe schema in one database starts. Public actions, arguments, result codes, tables and SDK support are retained, and SQLite is not affected. An existing extension is never moved. Checked on PostgreSQL 18.6 only. Package verification, live adoption and publication remain pending.
 
 `2.15.42` makes a `manage_docs` apply write exactly the previewed bytes and only the previewed file. Public actions, arguments, result codes, database schema and SDK support are retained. New receipts carry version 2, so an older server refuses them, and version 1 receipts for a document write are refused with a request for a new preview. Checked on SQLite; on PostgreSQL, previews still issue no apply receipts. Package verification, live adoption and publication remain pending.
 
@@ -54,7 +56,7 @@ The carried maintenance line rejects hollow `append_entry` payloads before any w
 
 It adds one new governed repair-planning capability and continues to carry the prior in-line capabilities: fast same-binding `set_project` reuse, queryable tool runtime telemetry, append/read timing surfaces, physical/logical reconciliation diagnostics, managed-doc case-report path repairs, unified create contract with anchored sections payload, structured error remediation envelopes, session write-authority contract, logging-never-blocked healing, agent-ready quality-check output, bulk quality checks, and Scribe write-barrier safety:
 
-- **Core package version:** `scribe-mcp==2.15.42` (exact preview-apply maintenance candidate)
+- **Core package version:** `scribe-mcp==2.15.43` (shared pg_trgm maintenance candidate)
 - **Python / SDK support:** Python `>=3.11`; `mcp>=2.0.0,<3.0`
 - **Historical SDK migration candidate closure:** `mcp==2.0.0`, `mcp-types==2.0.0`, `httpx2==2.5.0`
 - **Wire policy:** modern `2026-07-28` by default; named legacy `mcp==1.26.0` / `2025-11-25` only
@@ -70,6 +72,7 @@ It adds one new governed repair-planning capability and continues to carry the p
 
 | Core (`scribe-mcp`) | Status | Intended use |
 | --- | --- | --- |
+| `2.15.43` | Source candidate | Installs `pg_trgm` where the starting role and other Scribe schemas can use it; reviews passed; package/live/publication pending. |
 | `2.15.42` | Source candidate | Applies a `manage_docs` preview with the previewed bytes and only to the previewed file; reviews passed; package/live/publication pending. |
 | `2.15.41` | Source candidate | Recognizes known research-template defaults through existing SCF blockers; targeted checks pass; review/package/live/publication pending. |
 | `2.15.40` | Source candidate | Relinquishes descriptor ownership before close; coordinated POSIX process exclusion and storage guards pass; reviews, builds and clean-room install passed 2026-11-02; live/publication tracked separately. |

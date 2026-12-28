@@ -1,7 +1,7 @@
 # Release File Map
 
 Updated: **2026-11-02**
-Coverage: **2.15.42 exact preview-apply maintenance candidate**
+Coverage: **2.15.43 shared pg_trgm maintenance candidate**
 
 The current delta is confined to recognition in `src/scribe_mcp/doc_management/scaffold_quality.py`, its existing `tests/test_manage_docs_scaffold_quality.py` regression module and six package/runtime/release metadata surfaces. Known unfilled research-template defaults produce existing SCF blockers without changing native scope parsing or valid populated content. Targeted source checks pass; independent review, package verification, live adoption and publication remain pending.
 
@@ -50,7 +50,7 @@ The maintenance delta is confined to PostgreSQL identity initialization and its 
 | Path | Classification | Notes |
 | --- | --- | --- |
 | `README.md` | Public contract | Primary public overview. |
-| `pyproject.toml` | Public contract / shipped manifest | Defines candidate `scribe-mcp==2.15.42`, Python `>=3.11`, MCP SDK support `>=2.0.0,<3.0`, and CLI scripts. It carries the 2.11.1 hollow-`append_entry` rejection. The historical SDK migration candidate is `mcp==2.0.0` with `mcp-types==2.0.0` and `httpx2==2.5.0`; the modern wire default is `2026-07-28`. Named legacy compatibility is limited to `mcp==1.26.0`, protocol `2025-11-25`, handshake stdio, and retained `/sse` plus `/messages/`, with no automatic downgrade. |
+| `pyproject.toml` | Public contract / shipped manifest | Defines candidate `scribe-mcp==2.15.43`, Python `>=3.11`, MCP SDK support `>=2.0.0,<3.0`, and CLI scripts. It carries the 2.11.1 hollow-`append_entry` rejection. The historical SDK migration candidate is `mcp==2.0.0` with `mcp-types==2.0.0` and `httpx2==2.5.0`; the modern wire default is `2026-07-28`. Named legacy compatibility is limited to `mcp==1.26.0`, protocol `2025-11-25`, handshake stdio, and retained `/sse` plus `/messages/`, with no automatic downgrade. |
 | `MANIFEST.in` | Public contract / shipped manifest | Controls packaged data. |
 | `LICENSE` | Public contract | License terms. |
 | `docs/COMPATIBILITY_MATRIX.md` | Public contract | Baseline compatibility decision for this wave. |

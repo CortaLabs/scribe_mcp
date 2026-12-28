@@ -56,7 +56,8 @@ class _FakeSchemaConn:
 
     async def fetchval(self, query: str, *args: object) -> object:
         self.queries.append((query, args))
-        return None
+        # The pg_trgm probe names the schema to install into.
+        return "public" if "has_schema_privilege" in query else None
 
     async def close(self) -> None:
         self.closed = True
@@ -230,8 +231,14 @@ def test_ensure_schema_and_privileges_enables_pg_trgm_only(
     asyncio.run(bootstrap_module._ensure_schema_and_privileges(cfg))
 
     queries = [query for query, _args in conn.queries]
-    assert queries[0] == "CREATE EXTENSION IF NOT EXISTS pg_trgm;"
-    assert any(query == 'CREATE SCHEMA IF NOT EXISTS "scribe";' for query in queries)
+    # The application role has its schema grant first; the target is chosen under the lock.
+    assert queries[0] == 'CREATE SCHEMA IF NOT EXISTS "scribe";'
+    lock = next(i for i, query in enumerate(queries) if "pg_advisory_lock" in query)
+    assert lock > queries.index('GRANT USAGE, CREATE ON SCHEMA "scribe" TO "scribe_app";')
+    assert "has_schema_privilege" in queries[lock + 1]
+    assert conn.queries[lock + 1][1] == ("scribe", cfg.app_user)
+    assert queries[lock + 2] == "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;"
+    assert "pg_advisory_unlock" in queries[lock + 3]
     assert all("vector" not in query.lower() for query in queries)
 
 
@@ -260,7 +267,7 @@ def test_ensure_schema_applies_pg_trgm_without_vector(tmp_path: Path) -> None:
 
     queries = [query for query, _args in conn.queries]
     assert result is True
-    assert "CREATE EXTENSION IF NOT EXISTS pg_trgm;" in queries
+    assert "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;" in queries
     assert any(query == 'SET search_path TO "scribe", public;' for query in queries)
     assert any("CREATE TABLE IF NOT EXISTS example (id INTEGER)" in query for query in queries)
     assert all("vector" not in query.lower() for query in queries)
