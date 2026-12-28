@@ -1628,38 +1628,44 @@ async def create_background_receipt_tables(execute_many_fn: ExecuteManyFn) -> No
     await execute_many_fn(BACKGROUND_RECEIPT_TABLE_STATEMENTS)
 # A keyless row that carries no reason has never been classified.
 _NEVER_CLASSIFIED = (
-    "project_key IS NULL AND binding_state = 'unresolved' "
+    "project_key IS NULL AND binding_state IS 'unresolved' "
     "AND trim(COALESCE(binding_state_reason, '')) = ''"
 )
 _BAD_GENERATION = "binding_generation IS NULL OR binding_generation < 1"
 _USABLE_GENERATION = f"CASE WHEN {_BAD_GENERATION} THEN 1 ELSE binding_generation END"
-_MALFORMED_KEYLESS = (
-    f"project_key IS NULL AND NOT ({_NEVER_CLASSIFIED}) "
-    f"AND ({_BAD_GENERATION} OR binding_state IS NOT 'unresolved')"
+# Rows the sweep may not resolve: keyless ones that were classified before, and
+# unresolved ones that carry a reason although a key is still in them.
+_REPAIR_WITHOUT_LOOKUP = (
+    f"(project_key IS NULL AND NOT ({_NEVER_CLASSIFIED}) "
+    f"AND ({_BAD_GENERATION} OR binding_state IS NOT 'unresolved')) "
+    "OR (project_key IS NOT NULL AND binding_state IS NOT 'resolved' "
+    "AND trim(COALESCE(binding_state_reason, '')) <> '')"
 )
 _KEPT_REASON = (
     "CASE WHEN project_name IS NULL THEN 'project_name_absent' "
     "ELSE COALESCE(NULLIF(trim(binding_state_reason), ''), 'project_key_missing') END"
 )
 _BINDING_REPAIR_STATEMENTS = (
-    # Keyless rows that were classified before: repaired under the guard, so
-    # the update trigger cannot look their name up.
+    # Repaired under the guard, so the update trigger can neither look the name
+    # up nor resolve the row through a leftover key.
     f"""
     INSERT OR REPLACE INTO scribe_binding_classification_guard (session_id)
-    SELECT session_id FROM session_projects WHERE {_MALFORMED_KEYLESS};
+    SELECT session_id FROM session_projects WHERE {_REPAIR_WITHOUT_LOOKUP};
     """,
     f"""
     UPDATE session_projects
-    SET binding_generation = CASE
+    SET project_key = NULL,
+        binding_generation = CASE
             WHEN {_BAD_GENERATION} THEN 1
-            WHEN binding_state IS NOT 'unresolved'
+            WHEN project_key IS NOT NULL
+                OR binding_state IS NOT 'unresolved'
                 OR binding_state_reason IS NOT {_KEPT_REASON}
             THEN binding_generation + 1
             ELSE binding_generation
         END,
         binding_state = 'unresolved',
         binding_state_reason = {_KEPT_REASON}
-    WHERE {_MALFORMED_KEYLESS};
+    WHERE {_REPAIR_WITHOUT_LOOKUP};
     """,
     "DELETE FROM scribe_binding_classification_guard;",
     # The writes below only have to pass the table CHECK; the update trigger
