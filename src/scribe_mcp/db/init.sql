@@ -265,7 +265,8 @@ CREATE TABLE IF NOT EXISTS session_projects (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Keep fresh initialization aligned with migration 007's C-05 authority rule.
+-- Binding classifier. Identical to migration 008: this file runs on every start,
+-- so an older body here would replace the one the migration installed.
 -- scribe:statement-boundary
 CREATE OR REPLACE FUNCTION session_projects_classify_binding()
 RETURNS trigger
@@ -278,14 +279,23 @@ DECLARE
     usable_key_count BIGINT;
     usable_key TEXT;
     supplied_key TEXT;
+    name_match_count BIGINT;
+    key_removed BOOLEAN := FALSE;
 BEGIN
-    supplied_key := NULLIF(BTRIM(NEW.project_key), '');
+    supplied_key := NEW.project_key;
 
     IF TG_OP = 'UPDATE' THEN
         NEW.binding_generation := OLD.binding_generation;
         IF NEW.binding_generation IS NULL THEN
             NEW.binding_generation := 1;
         END IF;
+
+        -- A key taken off a row that keeps its name (its project was deleted)
+        -- must not be replaced by a name lookup: that could select a
+        -- different project of the same name.
+        key_removed := OLD.project_key IS NOT NULL
+            AND NEW.project_key IS NULL
+            AND NEW.project_name IS NOT DISTINCT FROM OLD.project_name;
 
         -- An unchanged key is merely the stored value when a legacy writer
         -- rebinds by project_name. Derive the new canonical key in that case.
@@ -297,9 +307,10 @@ BEGIN
         NEW.binding_generation := 1;
     END IF;
 
-    -- Classification always starts unresolved. A caller-supplied key is only
-    -- accepted after it agrees with the canonical project selected by the
-    -- session's repository and project name.
+    -- Classification always starts unresolved. A supplied key selects the
+    -- project in any root and is accepted only with that project's name. Without
+    -- a key the name is looked up in the session's root. Neither branch decides
+    -- whether a caller may use the project.
     NEW.project_key := NULL;
     NEW.binding_state := 'unresolved';
 
@@ -310,8 +321,27 @@ BEGIN
 
     IF NEW.project_name IS NULL THEN
         NEW.binding_state_reason := 'project_name_absent';
+    ELSIF key_removed THEN
+        NEW.binding_state_reason := 'project_key_missing';
     ELSIF session_found IS NOT TRUE THEN
         NEW.binding_state_reason := 'session_missing';
+    ELSIF supplied_key IS NOT NULL THEN
+        SELECT COUNT(*), COUNT(*) FILTER (WHERE p.name = NEW.project_name)
+        INTO match_count, name_match_count
+        FROM scribe_projects AS p
+        WHERE p.project_key = supplied_key;
+
+        IF BTRIM(supplied_key) = '' THEN
+            NEW.binding_state_reason := 'project_key_missing';
+        ELSIF match_count > 1 THEN
+            NEW.binding_state_reason := 'project_identity_ambiguous';
+        ELSIF name_match_count <> 1 THEN
+            NEW.binding_state_reason := 'project_key_mismatch';
+        ELSE
+            NEW.project_key := supplied_key;
+            NEW.binding_state := 'resolved';
+            NEW.binding_state_reason := NULL;
+        END IF;
     ELSE
         SELECT
             COUNT(*),
@@ -328,8 +358,6 @@ BEGIN
             NEW.binding_state_reason := 'project_identity_ambiguous';
         ELSIF usable_key_count <> 1 THEN
             NEW.binding_state_reason := 'project_key_missing';
-        ELSIF supplied_key IS NOT NULL AND supplied_key IS DISTINCT FROM usable_key THEN
-            NEW.binding_state_reason := 'project_key_mismatch';
         ELSE
             NEW.project_key := usable_key;
             NEW.binding_state := 'resolved';
