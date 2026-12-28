@@ -1,7 +1,13 @@
 # Release Surface
 
-Updated: **2026-12-27**
-Applies to: **2.15.43 shared pg_trgm maintenance candidate**
+Updated: **2026-12-28**
+Applies to: **2.15.44 PostgreSQL tool-log maintenance candidate**
+
+## 2.15.44 source candidate
+
+On PostgreSQL, the log entry of a tool call ran the complete schema setup on a new connection each time: the setup lock, all statements of `init.sql` and the replacement of a trigger on `session_projects`. A storage instance now does this only until its schema is ready. If an insert finds its table missing, the setup runs once more and the insert is repeated once; if that setup fails, the next entry or storage call tries again. A failing log entry still never fails the tool call. If a table was dropped and the setup keeps failing, other storage calls of that instance report the setup error too, until the setup succeeds.
+
+Independent behavioral and quality reviews passed at source level. The 94 tests of the three affected test files pass on PostgreSQL 18.6; the first repair's tests fail in six cases without it. Measured on a test server for the normal path: one entry fell from 67 to 39 ms (median), 32 at once from 2.4 to 1.2 seconds until all were written, an entry no longer waits for an open reader of `session_projects`, and none was lost. Known limits: each entry still opens its own connection, which is most of the remaining time; the first entries at once on an instance that was never set up each run the setup; several servers on one database, other PostgreSQL versions and the effect on a live server were not measured. The full suite was not run. Package verification, live adoption and publication remain pending.
 
 ## 2.15.43 source candidate
 

@@ -45,7 +45,11 @@ Scribe turns that into a tighter loop:
 
 ## Maintenance candidate
 
-Maintenance candidate: `scribe-mcp 2.15.43` · Updated: `2026-12-27`
+Maintenance candidate: `scribe-mcp 2.15.44` · Updated: `2026-12-28`
+
+On PostgreSQL, logging a tool call no longer runs the whole schema setup again. Before, every tool call took the schema lock and replaced a trigger on the session table for its log entry, so entries queued behind each other and behind open readers of that table. Now a storage instance runs the setup once, and again only if a table is missing. SQLite is not affected.
+
+### Retained 2.15.43 evidence
 
 On PostgreSQL, a second Scribe schema in the same database now starts: the `pg_trgm` extension goes into `public` when the role that will use it may use that schema, and otherwise into the Scribe schema being started. Before, it landed in the first Scribe schema and every other one failed with `operator class "gin_trgm_ops" does not exist`. An existing extension is never moved; [the install guide](docs/INSTALL_AND_BOOTSTRAP.md) says how to check it and when to move it.
 

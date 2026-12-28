@@ -2434,12 +2434,18 @@ class PostgresStorage(StorageBackend):
                 command_timeout=COMMAND_TIMEOUT_SECONDS,
                 server_settings={"search_path": f"{self._schema_name},public"},
             )
-            try:
+
+            async def _bootstrap() -> None:
                 await ensure_schema_on_connection(
                     conn=conn,
                     schema_name=self._schema_name,
                     schema_path=SCHEMA_PATH,
                 )
+                # Same DDL as _ensure_schema, whose lock and pool belong to the
+                # main loop and cannot be used from this thread's loop.
+                self._schema_ready = True
+
+            async def _insert() -> None:
                 await conn.execute(
                     """
                     INSERT INTO tool_calls (
@@ -2462,6 +2468,20 @@ class PostgresStorage(StorageBackend):
                     correlation_id,
                     measurement_scope,
                 )
+
+            try:
+                # The bootstrap takes the schema's lock and replaces a trigger,
+                # so an entry runs it only while this storage has no schema yet.
+                if not self._schema_ready:
+                    await _bootstrap()
+                try:
+                    await _insert()
+                except asyncpg.UndefinedTableError:
+                    # The schema or the table was dropped since. Not ready
+                    # until the rebuild succeeds, or a failed one would stick.
+                    self._schema_ready = False
+                    await _bootstrap()
+                    await _insert()
             finally:
                 await conn.close()
 
