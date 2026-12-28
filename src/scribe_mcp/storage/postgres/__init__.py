@@ -1929,7 +1929,10 @@ class PostgresStorage(StorageBackend):
                 target = targets[0]
                 wanted = ("resolved", project_key, target["name"])
 
-                if current is not None and self._binding_identity(current) == wanted:
+                # The key alone names the target. A stored older spelling of the
+                # name stays: the trigger reads a new name under an unchanged key
+                # as a stale key.
+                if current is not None and self._binding_identity(current)[:2] == wanted[:2]:
                     return self._binding_record(session_id, current, target["repo_root"])
 
                 # Own parameters in both statements, never EXCLUDED: the insert
