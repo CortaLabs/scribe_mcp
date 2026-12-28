@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import re
 import sqlite3
 import threading
@@ -387,6 +388,30 @@ class SQLiteInternals:
 
         return first in _WRITE_SQL_KEYWORDS
 
+    def _set_journal_mode(self, conn: sqlite3.Connection) -> None:
+        """Set the journal mode, waiting out another connection that is writing.
+
+        SQLite refuses the switch to WAL at once, without running the busy
+        handler, while another connection holds the write lock, which happens
+        when several processes start on a new file. busy_timeout cannot cover
+        that, so the limit is SQLITE_TIMEOUT_SECONDS, the time a connection is
+        opened with. SQLITE_BUSY_TIMEOUT_MS is not the limit: it may be set very
+        low, and SQLite does not consult it for this refusal. A file already in
+        the mode does not wait.
+        """
+        deadline = time.monotonic() + SQLITE_TIMEOUT_SECONDS
+        delay = SQLITE_LOCK_RETRY_BASE_SECONDS
+        while True:
+            try:
+                conn.execute(f"PRAGMA journal_mode = {SQLITE_JOURNAL_MODE};")
+                return
+            except sqlite3.OperationalError as exc:
+                if not self._is_locked_error(exc) or time.monotonic() >= deadline:
+                    raise
+            # Jitter keeps processes that were refused together from retrying together.
+            time.sleep(delay * random.uniform(0.5, 1.5))
+            delay = min(SQLITE_LOCK_RETRY_MAX_SECONDS, delay * 2)
+
     def connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(
@@ -400,7 +425,7 @@ class SQLiteInternals:
             conn.execute("PRAGMA foreign_keys = ON;")
             conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS};")
             # Enable WAL and moderate sync level for better concurrent read/write behavior.
-            conn.execute(f"PRAGMA journal_mode = {SQLITE_JOURNAL_MODE};")
+            self._set_journal_mode(conn)
             conn.execute(f"PRAGMA synchronous = {SQLITE_SYNCHRONOUS};")
             conn.execute(f"PRAGMA temp_store = {SQLITE_TEMP_STORE};")
         except BaseException:
