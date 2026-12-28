@@ -2301,8 +2301,21 @@ def test_sqlite_binding_supplied_key_must_match_one_project_and_its_name(tmp_pat
         # Name only: the session root alone, never another root.
         "s-name": ("same", None, "pk-same-home", None),
         "s-name-away": ("away", None, None, "project_identity_zero_matches"),
+        "s-name-twice": ("twice", None, None, "project_identity_ambiguous"),
+        "s-name-unkeyed": ("unkeyed", None, None, "project_key_missing"),
+        "s-name-blank-key": ("blankkey", None, None, "project_key_missing"),
     }
     _, conn = _binding_db(tmp_path, *cases, "s-blank")
+    conn.executemany(
+        "INSERT INTO scribe_projects (name, repo_root, project_key, progress_log_path) "
+        "VALUES (?, ?, ?, '/fixture/log.md')",
+        [
+            ("twice", _B_HOME, "pk-twice-a"),
+            ("twice", _B_HOME, "pk-twice-b"),
+            ("unkeyed", _B_HOME, None),
+            ("blankkey", _B_HOME, "  "),
+        ],
+    )
     for session, (name, supplied, stored, reason) in cases.items():
         state = "resolved" if stored else "unresolved"
         assert _bind_row(conn, session, name, supplied) == (name, stored, state, reason, 1), session
