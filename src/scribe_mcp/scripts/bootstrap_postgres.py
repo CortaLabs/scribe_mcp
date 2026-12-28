@@ -16,6 +16,7 @@ from urllib.parse import quote_plus, urlsplit, urlunsplit
 import asyncpg
 
 from scribe_mcp.config.settings import settings
+from scribe_mcp.storage.postgres.schema import ensure_pg_trgm
 
 DEFAULT_SUPERUSER_HOST = "127.0.0.1"
 DEFAULT_SUPERUSER_PORT = 5432
@@ -311,7 +312,7 @@ async def _ensure_schema_and_privileges(cfg: BootstrapConfig) -> None:
     )
     conn = await asyncpg.connect(superuser_app_dsn)
     try:
-        await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm;")
+        await ensure_pg_trgm(conn)
         await conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema_sql};")
         await conn.execute(f"ALTER SCHEMA {schema_sql} OWNER TO {admin_sql};")
         await conn.execute(f"GRANT ALL PRIVILEGES ON DATABASE {db_sql} TO {app_sql};")
