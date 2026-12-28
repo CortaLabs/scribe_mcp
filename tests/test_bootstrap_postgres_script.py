@@ -231,12 +231,14 @@ def test_ensure_schema_and_privileges_enables_pg_trgm_only(
     asyncio.run(bootstrap_module._ensure_schema_and_privileges(cfg))
 
     queries = [query for query, _args in conn.queries]
-    # The Scribe schema exists first; the target is chosen under the lock.
+    # The application role has its schema grant first; the target is chosen under the lock.
     assert queries[0] == 'CREATE SCHEMA IF NOT EXISTS "scribe";'
-    assert "pg_advisory_lock" in queries[1]
-    assert "has_schema_privilege" in queries[2]
-    assert queries[3] == "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;"
-    assert "pg_advisory_unlock" in queries[4]
+    lock = next(i for i, query in enumerate(queries) if "pg_advisory_lock" in query)
+    assert lock > queries.index('GRANT USAGE, CREATE ON SCHEMA "scribe" TO "scribe_app";')
+    assert "has_schema_privilege" in queries[lock + 1]
+    assert conn.queries[lock + 1][1] == ("scribe", cfg.app_user)
+    assert queries[lock + 2] == "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;"
+    assert "pg_advisory_unlock" in queries[lock + 3]
     assert all("vector" not in query.lower() for query in queries)
 
 

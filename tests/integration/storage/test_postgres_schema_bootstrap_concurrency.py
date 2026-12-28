@@ -376,7 +376,11 @@ def test_database_that_already_has_pg_trgm_is_left_as_it_is(
 
 
 async def _run_bootstrap_script(
-    dsn: str, schema_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    dsn: str,
+    schema_name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    app_user: str | None = None,
 ) -> None:
     """Run the operator script's schema step against the disposable database."""
     probe = await asyncpg.connect(dsn)
@@ -388,7 +392,7 @@ async def _run_bootstrap_script(
     cfg = bootstrap_script.BootstrapConfig(
         superuser_user=role, superuser_password="", superuser_host="", superuser_port=5432,
         superuser_db=database, admin_user=role, admin_password="", admin_host="",
-        admin_port=5432, admin_db=database, app_user=role, app_password="", app_host="",
+        admin_port=5432, admin_db=database, app_user=app_user or role, app_password="", app_host="",
         app_port=5432, app_db=database, schema_name=schema_name,
         env_path=tmp_path / ".env", overwrite_env=False, persist_superuser_env=False,
         dry_run=False,
@@ -559,6 +563,30 @@ def test_bootstrap_script_without_public_schema(
     async def run() -> None:
         await _execute_once(fresh_database, "DROP SCHEMA public CASCADE;")
         await _run_bootstrap_script(fresh_database, "scribe", tmp_path, monkeypatch)
+        assert await _trgm_schema(fresh_database) == "scribe"
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_bootstrap_script_places_pg_trgm_for_the_application_role(
+    fresh_database: str,
+    scribe_role: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        # The script connects as a superuser; the application role may not use public.
+        await _execute_once(fresh_database, "REVOKE ALL ON SCHEMA public FROM PUBLIC;")
+        await _run_bootstrap_script(
+            fresh_database, "scribe", tmp_path, monkeypatch, app_user=scribe_role
+        )
+        assert await _public_privileges(fresh_database, scribe_role) == (False, False)
+        assert await _trgm_schema(fresh_database) == "scribe"
+
+        await _start_as(fresh_database, scribe_role, "scribe")
         assert await _trgm_schema(fresh_database) == "scribe"
 
     asyncio.run(run())
