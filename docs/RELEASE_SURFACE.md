@@ -1,7 +1,13 @@
 # Release Surface
 
 Updated: **2026-12-28**
-Applies to: **2.15.44 PostgreSQL tool-log maintenance candidate**
+Applies to: **2.15.45 SQLite first-start maintenance candidate**
+
+## 2.15.45 source candidate
+
+Processes that started together on a SQLite file that did not exist yet failed in two ways. Several places looked for a column and then added it, so a process could find that another one had added it in between (`duplicate column name`). And SQLite refuses the switch to WAL at once, whatever the busy timeout is, while another connection writes (`database is locked`). Now exactly the expected `duplicate column name` is accepted, and only the switch to WAL is repeated on a lock error, with a growing pause, up to the timeout the connection is opened with. The project registry, which opens the same file, had both faults and ran switched off without a word; it is repaired the same way, and a registry that cannot be opened is logged once per process as a warning.
+
+Independent behavioral and quality reviews passed at source level. The 77 tests of the three affected test files pass. Measured on a test server: of 8 processes started together on a new file, 1 to 2 came up before; now no storage start failed in 78 rounds with 3 or 8 processes, 80 of 80 registries opened (68 of 80 before), and none of 72 starts with 8 or 16 processes failed that opened both with default settings. Starting on an existing file takes as long as before. 2.15.38 and this version were run on one database, in turns and side by side, on SQLite and PostgreSQL, without a lost entry or a changed schema. Known limits: with a busy timeout of 10 ms a start can still fail while waiting for an ordinary lock; the registry's own column additions wait 500 ms by default; a file that is not in WAL mode and stays locked for good is tried for up to five times the timeout before the error appears. Windows, other file systems and the effect on a live server were not measured. The full suite was not run. Package verification, live adoption and publication remain pending.
 
 ## 2.15.44 source candidate
 
