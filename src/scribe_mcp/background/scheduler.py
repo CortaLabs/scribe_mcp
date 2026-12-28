@@ -18,9 +18,6 @@ from scribe_mcp.background.models import (
 from scribe_mcp.background.store import BackgroundReceiptStoreV1
 
 
-_LANES: tuple[BackgroundLane, ...] = ("control", "durable", "heavy")
-
-
 def _positive_integer(name: str, value: int) -> None:
     if not isinstance(value, int) or isinstance(value, bool) or value < 1:
         raise ValueError(f"{name} must be a positive integer")
@@ -251,6 +248,8 @@ class BackgroundSchedulerV1:
                     )
                 except BaseException:
                     self._restore_scheduler_state(state_before_choice)
+                    # The claim may have leased: date the next wait from the next observation.
+                    self._capped.add(project_key)
                     raise
                 if receipt is None:
                     self._restore_scheduler_state(state_before_choice)
@@ -355,14 +354,14 @@ class BackgroundSchedulerV1:
         # Durable and heavy share what the control reserve leaves, queued control or not.
         shared_full = active_by_lane["durable"] + active_by_lane["heavy"] >= shared
         heavy_full = active_by_lane["heavy"] >= max(0, shared - self._config.durable_reserved_slots)
-        # Control may not take a slot that waiting durable work has reserved.
-        control_full = any(lane == "durable" for lane, _ in candidates) and (
+        # No other lane may take a slot that waiting durable work has reserved.
+        reserve_held = any(lane == "durable" for lane, _ in candidates) and (
             free - 1 < self._config.durable_reserved_slots - active_by_lane["durable"]
         )
         blocked = {
-            "control": control_full,
+            "control": reserve_held,
             "durable": shared_full,
-            "heavy": shared_full or heavy_full,
+            "heavy": shared_full or heavy_full or reserve_held,
         }
         return {partition: rows for partition, rows in candidates.items() if not blocked[partition[0]]}
 

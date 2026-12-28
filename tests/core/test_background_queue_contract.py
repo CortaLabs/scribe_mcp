@@ -318,12 +318,15 @@ def legal_partitions(double, config, at, refused=()):
         return set()
     shared = config.global_concurrency - config.control_reserved_slots
     durable_waiting = any(lane == "durable" for lane, _ in waiting)
+    free_after = config.global_concurrency - len(live) - 1
+    unfilled = config.durable_reserved_slots - lanes["durable"]
     legal = set()
     for lane, project in waiting:
+        # Only durable work itself may use what its waiting work has reserved.
+        if lane != "durable" and durable_waiting and free_after < unfilled:
+            continue
         if lane == "control":
-            free_after = config.global_concurrency - len(live) - 1
-            if durable_waiting and free_after < config.durable_reserved_slots - lanes["durable"]:
-                continue
+            pass
         elif lanes["durable"] + lanes["heavy"] >= shared:
             continue
         elif lane == "heavy" and lanes["heavy"] >= max(0, shared - config.durable_reserved_slots):
@@ -1427,6 +1430,45 @@ class TestSBRScheduler:
             for n in range(4):
                 await ready(store, intent(clock, f"e{n}", 0, lane="control"), bound)
             assert [row.lane for row in await fill()] == ["control"] * 4
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("durable,expected", [
+        ("waiting", "durable"), ("absent", "heavy"), ("capped", "heavy")])
+    async def test_heavy_leaves_a_slot_only_to_durable_work_that_can_be_served(
+            self, tmp_path, durable, expected):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            for project in ("c1", "c2", "c3"):
+                await ready(store, intent(clock, project, 0, lane="control"), bound)
+            for n in range(2):
+                await ready(store, intent(clock, "H", n), bound)
+            rows = [await scheduling.claim_next("fill", lease_ms=600000) for _ in range(4)]
+            assert [row.lane for row in rows] == ["control", "heavy", "control", "control"]
+            await finish(store, rows[1])
+            if durable != "absent":
+                # c1 still holds its control lease, so its durable job cannot be served.
+                project = "c1" if durable == "capped" else "d"
+                await ready(store, intent(clock, project, 0, lane="durable"), bound)
+            assert (await scheduling.claim_next("fifth", lease_ms=600000)).lane == expected
+
+    @pytest.mark.asyncio
+    async def test_a_claim_that_leased_then_raised_invents_no_wait(self, tmp_path, monkeypatch):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            await ready(store, intent(clock, "A", 0), bound)
+            claim, leased = store.claim, []
+
+            async def lease_then_raise(*args, **kwargs):
+                leased.append(await claim(*args, **kwargs))
+                raise RuntimeError("lost reply")
+
+            monkeypatch.setattr(store, "claim", lease_then_raise)
+            with pytest.raises(RuntimeError):
+                await scheduling.claim_next("lost", lease_ms=600000)
+            monkeypatch.setattr(store, "claim", claim)
+            await ready(store, intent(clock, "A", 1), bound)
+            clock.advance(20000)
+            await finish(store, leased[0])
+            assert await scheduling.claim_next("next", lease_ms=600000) is not None
+            assert scheduling.metrics_snapshot().starvation_windows_ge_5s == 0
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("waits,expected", [((4999,), 0), ((5000,), 1), ((5000, 15000), 1)])
