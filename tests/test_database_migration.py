@@ -793,7 +793,7 @@ def test_migration_007_classifies_unresolved_legacy_bindings_instead_of_refusing
 def test_migration_007_keeps_the_legacy_postgres_binding_writer_working(
     m007_database, tmp_path
 ):
-    """The runtime writer still inserts project_name only; 007 must not reject it."""
+    """Older servers still write project_name only; 007 must not reject them."""
     import asyncpg
 
     from scribe_mcp.storage.postgres import PostgresStorage
@@ -809,9 +809,19 @@ def test_migration_007_keeps_the_legacy_postgres_binding_writer_working(
         storage = PostgresStorage(m007_database, schema_name="scribe", pool_min_size=1, pool_max_size=2)
         await storage.setup()
         try:
-            await storage.set_session_project("s-new", "normal")
-            await storage.set_session_project("s-normal", "ghost")
-            await storage.set_session_project("s-zero", "normal")
+            # The statement older servers run, kept verbatim: this server binds by key.
+            for session_id, name in (("s-new", "normal"), ("s-normal", "ghost"), ("s-zero", "normal")):
+                await storage._execute(
+                    """
+                    INSERT INTO session_projects (session_id, project_name, updated_at)
+                    VALUES ($1, $2, NOW())
+                    ON CONFLICT(session_id) DO UPDATE SET
+                        project_name = EXCLUDED.project_name,
+                        updated_at = NOW();
+                    """,
+                    session_id,
+                    name,
+                )
             assert await storage.get_session_project("s-normal") is None
         finally:
             await storage.close()
