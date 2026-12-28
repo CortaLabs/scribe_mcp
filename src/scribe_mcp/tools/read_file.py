@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ import re
 from datetime import date, datetime
 from fnmatch import fnmatch
 from pathlib import Path
+from threading import Lock
 from typing import Any, Dict, Iterable, List, Optional, Union
 
 import yaml
@@ -46,6 +48,7 @@ _SECTION_ID_PATTERN = re.compile(r"^<!--\s*ID:\s*(?P<section>[^>]+?)\s*-->$")
 
 # Lazy-load tiktoken encoder
 _tiktoken_encoder = None
+_tiktoken_encoder_lock = Lock()
 logger = logging.getLogger(__name__)
 
 
@@ -151,19 +154,26 @@ _READ_FILE_INPUT_SCHEMA: Dict[str, Any] = _build_read_file_input_schema()
 def _get_tiktoken_encoder():
     """Get or create tiktoken encoder (lazy loaded)."""
     global _tiktoken_encoder
-    if _tiktoken_encoder is None:
+    if _tiktoken_encoder is not None:
+        return _tiktoken_encoder
+    with _tiktoken_encoder_lock:
+        if _tiktoken_encoder is not None:
+            return _tiktoken_encoder
         try:
             import tiktoken
-            _tiktoken_encoder = tiktoken.get_encoding("cl100k_base")  # Claude's encoding
         except ImportError:
             return None
+        from scribe_mcp.utils.tokens import _load_packaged_encoder
+
+        _tiktoken_encoder = _load_packaged_encoder("cl100k_base", tiktoken)
     return _tiktoken_encoder
 
 def _count_tokens(text: str) -> int:
     """Count tokens in text using tiktoken, fallback to char estimate."""
     encoder = _get_tiktoken_encoder()
     if encoder:
-        return len(encoder.encode(text))
+        # File content is literal data, including reserved-token spellings.
+        return len(encoder.encode(text, disallowed_special=()))
     # Fallback: ~4 chars per token
     return len(text) // 4
 
@@ -319,7 +329,9 @@ def _scan_file(path: Path) -> Dict[str, Any]:
 
     encoding = "utf-8"
     try:
-        sample.decode("utf-8")
+        # A bounded sample may end inside a valid UTF-8 sequence. Only flush
+        # the decoder at actual EOF, where an incomplete sequence is invalid.
+        codecs.getincrementaldecoder("utf-8")().decode(sample, final=size <= len(sample))
         encoding = "utf-8"
     except UnicodeDecodeError:
         encoding = "latin-1"
@@ -838,19 +850,32 @@ def _scan_repository_imports(repo_root: Path, max_files: int = 500) -> Dict[str,
     files_skipped = 0
 
     try:
-        # Find all .py files recursively
+        # Prune excluded subtrees before entering them. Preserve rglob's order:
+        # matching entries first, then each non-symlink directory depth first.
+        # Keep directory entries ending in .py as candidates too, so they still
+        # consume the same file limit and reach the existing read-error path.
         all_py_files = []
-        for py_file in repo_root.rglob('*.py'):
-            # Check if file is in an excluded directory
-            if any(excluded_dir in py_file.parts for excluded_dir in excluded_dirs):
+        directories = [] if excluded_dirs.intersection(repo_root.parts) else [repo_root]
+        while directories:
+            directory = directories.pop()
+            try:
+                with os.scandir(directory) as iterator:
+                    entries = [entry for entry in iterator if entry.name not in excluded_dirs]
+            except PermissionError:
                 continue
-
-            all_py_files.append(py_file)
-
-            # Early termination check
-            if len(all_py_files) >= max_files:
+            for entry in entries:
+                if fnmatch(entry.name, '*.py'):
+                    all_py_files.append(directory / entry.name)
+                    if len(all_py_files) >= max_files:
+                        break
+            if all_py_files and len(all_py_files) >= max_files:
                 logging.warning(f"Repository scan hit max_files limit ({max_files}). Stopping early.")
                 break
+            children = []
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    children.append(directory / entry.name)
+            directories.extend(reversed(children))
 
         # Process each Python file
         for py_file in all_py_files:
@@ -1407,10 +1432,20 @@ def _extract_imports(
         }
     """
     import ast
+    from collections import deque
 
     imports = []
+    nodes = deque([tree])
+    statement_containers = (ast.stmt, ast.ExceptHandler, ast.match_case)
 
-    for node in ast.walk(tree):
+    while nodes:
+        node = nodes.popleft()
+        # Only statement suites can contain imports, including except handlers
+        # and match cases. Expressions, aliases, and arguments cannot.
+        # Keep breadth-first order (and max_imports behavior) without walking
+        # large literals, annotations, calls, or other unrelated expressions.
+        nodes.extend(child for child in ast.iter_child_nodes(node)
+                     if isinstance(child, statement_containers))
         # Handle: import module_name, import module_name as alias
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -2852,7 +2887,8 @@ async def read_file(
             # File exceeds token limit - truncate to fit
             # Binary search to find how many lines fit in token limit
             low, high = 1, line_count
-            best_lines = 100  # Minimum
+            # The empty prefix is valid even when the first line exceeds the cap.
+            best_lines = 0
             while low <= high:
                 mid = (low + high) // 2
                 test_chunk = _extract_line_range(target, encoding, 1, mid)

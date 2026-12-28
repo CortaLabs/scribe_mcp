@@ -1,29 +1,7 @@
 # Release File Map
 
-Updated: **2026-11-02**
-Coverage: **2.15.45 SQLite first-start maintenance candidate**
-
-The current delta is confined to recognition in `src/scribe_mcp/doc_management/scaffold_quality.py`, its existing `tests/test_manage_docs_scaffold_quality.py` regression module and six package/runtime/release metadata surfaces. Known unfilled research-template defaults produce existing SCF blockers without changing native scope parsing or valid populated content. Targeted source checks pass; independent review, package verification, live adoption and publication remain pending.
-
-### Retained 2.15.40 evidence
-
-The current repair delta stays in the existing file_lock boundary, WAL test module and six metadata surfaces. Ownership is relinquished before intermediate close, with real descriptor-reuse/error protection and coordinated POSIX portalocker/fcntl process exclusion guards. Storage collection includes the guards; prior functions and WAL-through-EOF source remain. Targeted checks pass. No new dependency, protocol, polling or durability change; no final speedup or native Windows claim. As of 2026-11-02, independent behavioral and quality reviews, the wheel and source builds with metadata checks, and a clean-room install have passed. Publication and supervised live acceptance are tracked separately and are not claimed here.
-
-### Retained 2.15.39 evidence
-
-The current delta is confined to the imports and existing `file_lock` region in `src/scribe_mcp/utils/files.py`, added guards and canonical fixture in `tests/test_wal_append.py`, and six package/runtime/release metadata surfaces. It repairs fallback capabilities, shared deadline and resource/descriptor-reuse cleanup; the WAL implementation and subsequent source bytes are unchanged. Sixty scoped source checks pass. The historical faster-polling experiment was rejected; final polling cadence is retained and no speedup/SLO or native Windows claim is made. Independent review, package verification, live adoption and publication remain pending.
-
-### Retained 2.15.38 evidence
-
-The current delta is confined to `src/scribe_mcp/doc_management/scaffold_quality.py`, `src/scribe_mcp/doc_management/quality/scopes.py`, their two regression modules and six package/runtime/release metadata surfaces. Full scope, context and warning parity and component CPU benefit are verified. Independent review, package verification, live adoption and publication remain pending; no reminder deadline or fleet latency guarantee follows.
-
-### Retained 2.15.37 evidence
-
-The current delta is confined to existing WAL validation metadata, its regression coverage and six release surfaces. Bounded lineage and commit evidence avoid proven cooperative interleaving rescans while retaining authoritative fallbacks and the 32-journal limit. Journal format, locks, permissions, durability and SDK support are retained. Independent review, package verification, live adoption and publication remain pending. Lock contention and external-process scan costs remain limitations.
-
-### Retained 2.15.36 evidence
-
-The maintenance delta is confined to PostgreSQL identity initialization and its regression coverage. Successful setup is reused per storage lifecycle; concurrent first use, retry and reopen remain safe. Public APIs, schemas, SDK support and durability are unchanged. Independent review, package verification, live adoption and publication remain pending. Historical `2.15.35` evidence below remains attributed to that release; append lock contention is a separate limitation.
+Baseline date: **2026-08-26**
+Coverage: **3.3.92 development candidate; integration and publication pending**
 
 ## Table of contents
 
@@ -50,7 +28,7 @@ The maintenance delta is confined to PostgreSQL identity initialization and its 
 | Path | Classification | Notes |
 | --- | --- | --- |
 | `README.md` | Public contract | Primary public overview. |
-| `pyproject.toml` | Public contract / shipped manifest | Defines candidate `scribe-mcp==2.15.45`, Python `>=3.11`, MCP SDK support `>=2.0.0,<3.0`, and CLI scripts. It carries the 2.11.1 hollow-`append_entry` rejection. The historical SDK migration candidate is `mcp==2.0.0` with `mcp-types==2.0.0` and `httpx2==2.5.0`; the modern wire default is `2026-07-28`. Named legacy compatibility is limited to `mcp==1.26.0`, protocol `2025-11-25`, handshake stdio, and retained `/sse` plus `/messages/`, with no automatic downgrade. |
+| `pyproject.toml` | Public contract / shipped manifest | Defines development candidate `scribe-mcp==3.3.92`, Python `>=3.11`, compatible MCP SDK 2.x range `>=2.0.0,<3.0`, and CLI scripts. The isolated current-protocol test environment uses `mcp==2.3.0` and `mcp-types==2.3.0`; the supported wire revision is `2026-07-28`. SDK 1.x, older protocol revisions and paired `/sse` plus `/messages/` are unsupported. Removal of obsolete compatibility code remains required before release. |
 | `MANIFEST.in` | Public contract / shipped manifest | Controls packaged data. |
 | `LICENSE` | Public contract | License terms. |
 | `docs/COMPATIBILITY_MATRIX.md` | Public contract | Baseline compatibility decision for this wave. |
@@ -67,10 +45,9 @@ The maintenance delta is confined to PostgreSQL identity initialization and its 
 | --- | --- | --- |
 | `src/scribe_mcp/__main__.py` | Shipped package source | CLI/server entry target. |
 | `src/scribe_mcp/server.py` | Shipped package source | Core server runtime. |
-| `src/scribe_mcp/server_sse.py` | Shipped package source | SSE entry path. |
+| `src/scribe_mcp/server_sse.py` | Shipped package source | Streamable HTTP entry path at `/mcp`; the historical launch selector remains an alias. |
 | `src/scribe_mcp/tools/**` | Shipped package source | Tool implementations. |
 | `src/scribe_mcp/storage/**` | Shipped package source | Storage backends. |
-| `src/scribe_mcp/state/**` | Shipped package source | Session state and explicit project selection; identity/activity persistence preserves selected binding rows. |
 | `src/scribe_mcp/doc_management/**` | Shipped package source | Document management runtime. |
 | `src/scribe_mcp/bridges/**` | Shipped package source | Bridge/plugin runtime framework. |
 | `src/scribe_mcp/config/**` | Shipped package source | Runtime settings and config helpers. |
@@ -85,7 +62,7 @@ The maintenance delta is confined to PostgreSQL identity initialization and its 
 | Changelog/version-memory behavior must be documented with the release bump. | Project `CHANGELOG.md`, derived global reconciliation, and version-context warnings are user-visible governance behavior. |
 | Missing accepted coverage for the current `pyproject.toml` version is release-blocking. | `SCF_CHANGELOG_CURRENT_VERSION_MISSING` appears via `quality_check`, reminders, and `project_health` until managed changelog coverage and reconciliation proof are complete. |
 
-The six package/documentation surfaces prepare candidate `2.15.35`, carrying the historical `2.15.34` component evidence. The WAL hotfix bounds POSIX validation metadata to 32 journals, eliminating repeated warm scans while retaining authoritative cold/external/recovery/non-POSIX validation. Format, durability, SDK, API, schema and authorization contracts are unchanged. Worker source checks pass 119 cases; the coordinator reports 55 source checks passing in 8.86s. Independent hotfix reviews, package verification, live adoption and publication remain pending. Private CI configuration and its copied environment are local-only and excluded from publication. Consumer integrations are packaged and versioned separately.
+Package metadata, runtime version surfaces, README, compatibility documentation and release status identify development candidate `3.3.92` together. Keep these surfaces consistent at each checkpoint. The [release status](RELEASE_SURFACE.md) records verified changes and pending integration, publication and live acceptance; this file classifies release contents and does not certify those gates.
 
 ## Public support material
 
@@ -95,6 +72,7 @@ The six package/documentation surfaces prepare candidate `2.15.35`, carrying the
 | `docs/examples/**` | Public support material | Public example configs and snippets. |
 | `skills/**` | Public support material | Public skills copied from generated output when intentionally promoted. |
 | `tests/**` | Public support material | Verification material (not runtime state). |
+| `tests/fixtures/tokenizer/**` | Public test data | Authentic cl100k data and upstream MIT notice for source-distribution tests; excluded from the runtime wheel. |
 | `deploy/**` | Public support material | Deployment references. |
 
 ## Public skills

@@ -1,105 +1,276 @@
 # Release Surface
 
 Updated: **2026-12-28**
-Applies to: **2.15.45 SQLite first-start maintenance candidate**
+Applies to: **v3.3.92 development candidate; default projection, integration and fleet acceptance pending**
 
-## 2.15.45 source candidate
+## Development candidate
 
-Processes that started together on a SQLite file that did not exist yet failed in two ways. Several places looked for a column and then added it, so a process could find that another one had added it in between (`duplicate column name`). And SQLite refuses the switch to WAL at once, whatever the busy timeout is, while another connection writes (`database is locked`). Now exactly the expected `duplicate column name` is accepted, and only the switch to WAL is repeated on a lock error, with a growing pause, up to the timeout the connection is opened with. The project registry, which opens the same file, had both faults and ran switched off without a word; it is repaired the same way, and a registry that cannot be opened is logged once per process as a warning.
+The 3.3.92 checkpoint integrates the reviewed 2.15.45 repair. Several processes can start at once on a SQLite file that does not exist yet: a step that adds a column accepts that another process has just added exactly that column, and only the switch to WAL is repeated on a lock error, for a bounded time. The project registry opens the same file and is repaired the same way; if it cannot be opened, the log says why, once per process. Package and live verification remain pending.
 
-Independent behavioral and quality reviews passed at source level. The 77 tests of the three affected test files pass. Measured on a test server: of 8 processes started together on a new file, 1 to 2 came up before; now no storage start failed in 78 rounds with 3 or 8 processes, 80 of 80 registries opened (68 of 80 before), and none of 72 starts with 8 or 16 processes failed that opened both with default settings. Starting on an existing file takes as long as before. 2.15.38 and this version were run on one database, in turns and side by side, on SQLite and PostgreSQL, without a lost entry or a changed schema. Known limits: with a busy timeout of 10 ms a start can still fail while waiting for an ordinary lock; the registry's own column additions wait 500 ms by default; a file that is not in WAL mode and stays locked for good is tried for up to five times the timeout before the error appears. Windows, other file systems and the effect on a live server were not measured. The full suite was not run. Package verification, live adoption and publication remain pending.
+The 3.3.91 checkpoint integrates the reviewed 2.15.44 repair. On PostgreSQL, the log entry of a tool call no longer runs the complete schema setup, which took the setup lock and replaced a trigger on `session_projects` each time. A storage instance runs it only until its schema is ready, and once more if an insert finds its table missing. If a table was dropped and the setup keeps failing, other storage calls of that instance report the setup error too, until the setup succeeds. Each entry still opens its own connection. A running server no longer puts its version of the trigger back when an older server on the same schema has replaced it; that happens at its next start. Package and live verification remain pending.
 
-## 2.15.44 source candidate
+The 3.3.90 checkpoint integrates the reviewed 2.15.43 repair: on PostgreSQL, `pg_trgm` goes into `public` when the role that will use it may use that schema, and otherwise into the Scribe schema being started, so a second Scribe schema in one database starts. An existing extension is never moved; the install guide says how to check it. The private server route now accepts `clear_session_project` from a token holder, and the public profile keeps refusing it. SQLite and PostgreSQL do not implement the operation yet and answer with an error that names it, so a client still cannot clear its binding. Behavioral, quality and security reviews passed at source level for the parts they apply to. Package and live verification remain pending.
 
-On PostgreSQL, the log entry of a tool call ran the complete schema setup on a new connection each time: the setup lock, all statements of `init.sql` and the replacement of a trigger on `session_projects`. A storage instance now does this only until its schema is ready. If an insert finds its table missing, the setup runs once more and the insert is repeated once; if that setup fails, the next entry or storage call tries again. A failing log entry still never fails the tool call. If a table was dropped and the setup keeps failing, other storage calls of that instance report the setup error too, until the setup succeeds.
+The 3.3.89 checkpoint integrates the reviewed 2.15.42 repair. A `manage_docs` apply writes the values its preview was made with, so the applied file has exactly the predicted bytes, and it writes only the file bound in the receipt. Another path is refused before the first write. After a possible write the result says that the document may have been changed and must be read before a retry. Receipts now have version 2; version 1 receipts for a document write are refused with a request for a new preview. Package and live verification remain pending.
 
-Independent behavioral and quality reviews passed at source level. The 94 tests of the three affected test files pass on PostgreSQL 18.6; the first repair's tests fail in six cases without it. Measured on a test server for the normal path: one entry fell from 67 to 39 ms (median), 32 at once from 2.4 to 1.2 seconds until all were written, an entry no longer waits for an open reader of `session_projects`, and none was lost. Known limits: each entry still opens its own connection, which is most of the remaining time; the first entries at once on an instance that was never set up each run the setup; several servers on one database, other PostgreSQL versions and the effect on a live server were not measured. The full suite was not run. Package verification, live adoption and publication remain pending.
+The 3.3.88 checkpoint adds the scheduler for the background queue. Control, durable and heavy work, and the projects within each lane, take turns by configured quantum and weight. Blocked work keeps its place, project limits and reserved slots are applied before every choice, and the starvation counter never reports a wait that did not happen, apart from the duration of one store read. A project with large jobs that its own limit blocks at every decision at which its lane could pay can still wait without end. The scheduler expects one instance per store, one clock shared with the store, leases longer than the handler, and claims that are not cancelled while in flight. No server path uses it yet, so runtime behavior is unchanged. Behavioral, truth, quality and security reviews passed at source level on SQLite; PostgreSQL, the worker and the service remain open.
 
-## 2.15.43 source candidate
+The 3.3.87 checkpoint adds the registered-project resolver. It selects a target by project key, then name and root, then unique name, then the session default, and only among roots the caller is authorized for. Missing, ambiguous and mismatched targets are refused without a write. No tool uses the resolver yet, so tool behavior is unchanged. Behavioral, truth, quality and security reviews passed at source level; wiring it into the tools remains open.
 
-A database holds one `pg_trgm` extension. Server start and the bootstrap script now install it into `public` when that schema exists and the role that will use it has `USAGE` on it, and otherwise into the Scribe schema being started. Server start checks the connected role, the bootstrap script the application role it prepares. The installation runs under one database-wide lock, so schemas that start at the same time do not collide. An existing extension is never moved. `docs/INSTALL_AND_BOOTSTRAP.md` says how to find an extension that sits in a Scribe schema, and under which condition moving it to `public` is safe.
+The 3.3.86 checkpoint removes private workspace markers from repository discovery. Such a file alone no longer makes a folder a repository, and it can no longer override an enclosing Git root. Public markers and authorization rules are unchanged. A folder that has only a private marker now resolves to the nearest marked parent folder, as any unmarked folder does, and a configured root that has only a private marker is ignored. Behavioral and security reviews passed; package and live verification remain pending.
 
-Independent behavioral and quality reviews passed at source level. The 36 tests of the two changed test files pass on PostgreSQL 18.6; without the change to the schema choice seven of them fail. The neighboring storage tests give the same two failures as before the change, one from the PostgreSQL limit named under 2.15.42 and one that needs a tokenizer download. Known limits: where `public` cannot be used, a second Scribe schema cannot use the extension of the first one; a role that loses `USAGE` on `public` later fails its next start; other PostgreSQL versions and a move by an owner without superuser rights are untested. The full suite was not run. Package verification, live adoption and publication remain pending.
+The 3.3.85 checkpoint integrates the reviewed 2.15.41 research-scaffold repair. Quality analysis recognizes the shipped research template's bracket defaults and instruction lines through the existing SCF rules, so an unfilled research document is blocked while populated research, dates, links and code examples remain valid. No parser, cache or public API was added. Package and live verification remain pending.
 
-## 2.15.42 source candidate
+The 3.3.84 checkpoint integrates two reviewed maintenance repairs. From 2.15.38, quality analysis reuses parsed frontmatter and skips inline parsing where raw text has no backtick; code scopes and warnings are preserved. From 2.15.39 and 2.15.40, file locking shares one monotonic deadline across mechanisms and gives up descriptor ownership before closing, so a failed close cannot affect a reused descriptor. Lock order, polling cadence and durability flushes are unchanged. Windows behavior is simulated in tests, not certified; package and live verification remain pending.
 
-A `manage_docs` apply writes the values its preview was made with: the time and acting agent are fixed at the preview, kept in the server-side receipt data and used again for frontmatter, template time variables, and names and paths of created documents. The check after the write is as strict as before. An apply writes only the file bound in the receipt; if the document name points to another file by then, it is refused before the first write with `APPLY_RECEIPT_TARGET_DRIFT`. After a possible write the result is `APPLY_RECEIPT_RECOVERY_REQUIRED` or carries the text that the document may have been changed and must be read before a retry. Receipts now have version 2: older servers refuse them, and version 1 receipts for a document write are refused with a request for a new preview. There is no schema change and no new public code; edits and creates without a receipt keep using the current time.
+The 3.3.83 checkpoint integrates the reviewed native exact-token component from 3.3.82 while retaining the 3.3.80 WAL and 3.3.81 SQLite repairs. Estimator and reader construct native tiktoken 0.14.0 encoders from six length- and hash-verified packaged resources across all seven supported recipes. Integrity errors remain retryable, literal reader data and concurrency controls are preserved, and the exact upstream Harmony alias is validated. Source behavioral and quality reviews passed; installed offline distribution, final startup/RSS, integration and fleet acceptance remain open.
 
-Independent behavioral, security and quality reviews passed at source level. The 74 tests of the change pass on Linux with SQLite; 37 neighboring test paths give the same three failures as before the change, one from the PostgreSQL limit below and two that need a tokenizer download. Known limits: on PostgreSQL, previews still issue no apply receipts; if a document name is removed between preview and apply, the result warns of a possible change although nothing was written; a refused edit is still recorded in the document update log, as before. The full suite was not run. Package verification, live adoption and publication remain pending.
+The 3.3.81 checkpoint restores SQLite reminder-history clearing after a missing asyncio import caused a NameError. Filtering by repository and agent, deletion counts, repeat clears and retained unrelated rows are covered through the real storage API.
 
-## 2.15.41 source candidate
+The 3.3.80 checkpoint integrates the reviewed 2.15.37 WAL interleaving repair. Bounded lineage and committed-ID evidence preserve validation across cooperative same-process writers while retaining authoritative fallbacks, the 32-journal bound, real file locks, permissions and all three durability flushes. Controlled interleaving avoids both redundant history scans; lock contention and conservative scans remain. This source integration does not certify fleet tail latency or exactly-once behavior.
 
-Research quality analysis recognizes the shipped template's literal bracket defaults and whole instruction lines through the existing SCF rules. A ready research scaffold now produces blockers; populated research, real dates, links, substantive unchecked work and excluded code examples remain valid. The repair retains native scopes, warning locations, ordering and quality overrides. Targeted source checks pass; independent review, distribution verification, live adoption and publication remain pending. Recognition is limited to known template defaults, with no new parser, cache, API or template-file reads during analysis.
+The 3.3.79 checkpoint carries the reviewed 2.15.36 PostgreSQL initialization repair. Successful identity setup is reused per storage lifecycle; concurrent first use is serialized, failures remain retryable, and close/reopen repeats setup. Existing scoped lookup, legacy backfill and explicit repair behavior remain intact. The storage regression module is selectable with its registered subsystem marker. This integration preserves the separate 3.x storage work; package and serving verification remain separate from component review.
 
-## 2.15.40 source candidate
+The 3.3.78 checkpoint integrates the reviewed full-file reader repair: literal reserved-token text remains readable, oversized first lines respect the existing 12,000-content-token limit, and UTF-8 scan boundaries preserve complete characters. Explicit full-content reads retain all decoded content. The source and regression tests match the reviewed 3.3.77 component; repository-discovery changes remain separate. Six verified tokenizer resources and their complete notices are tracked for forthcoming offline integration, but are not yet included in built distributions. Package, offline and live verification remain open.
 
-Intermediate fallback descriptor ownership is cleared before close, preventing a close-then-raise error from triggering cleanup against a reused descriptor. A real-descriptor regression preserves the original error and unrelated handle. Coordinated POSIX subprocess guards cover both portalocker and fcntl: held-lock timeout without entry, successful acquisition after release, no overlapping critical sections, and a bypass control that must fail the exclusion assertion. Storage collection includes the existing WAL module and all added guards. Targeted checks pass; deadlines, mechanism order, cadence, WAL format and durability remain unchanged. Windows remains simulated. As of 2026-11-02, independent behavioral and quality reviews, the wheel and source builds with metadata checks, and a clean-room install have passed. Publication and supervised live acceptance are tracked separately and are not claimed here; the historical rejected polling experiment supplies no final performance claim.
+The 3.3.74 checkpoint integrates the reviewed 2.15.35 WAL performance repair. Warm WAL appends now reuse a bounded 32-journal POSIX validation cache instead of parsing retained history twice. Cold access, external changes, recovery and non-POSIX platforms retain authoritative validation; locking, permissions, journal format and intent/log/commit fsync ordering are preserved. Integration, package and serving verification remain separate from the component review.
 
-## 2.15.39 source candidate
+The 3.3.73 checkpoint preserves server-issued project and repository identity when decoding remote project records. Upsert, fetch and list operations retain those fields; older responses that omit them keep the existing empty defaults. Transport authentication and public-profile restrictions are unchanged.
 
-The existing file-lock boundary defines Windows fallback capabilities independently, uses one monotonic acquisition deadline and releases owned resources despite unlock, target-close and replacement-open faults. A failed replacement open cannot close an unrelated descriptor that reused the released slot. Sibling locks, mechanism order, 250ms portalocker/100ms fcntl polling cadence, sandbox checks and three-fsync WAL durability remain intact. Sixty scoped WAL checks pass with simulated Windows coverage; native Windows is not certified. A historical faster-polling experiment was rejected after CPU/retry and retained-history median regressions, with workload confounders recorded; no final speedup, SLO or exactly-once claim follows. Independent review, package verification, live adoption and publication remain pending.
+The 3.3.72 checkpoint keeps exact token requests retryable after connection or data errors during encoder initialization, preserving the existing ImportError fallback. Its native-encoder recovery tests use a hash-verified, MIT-licensed fixture carried in the source distribution. The fixture is excluded from the runtime wheel; portable offline counting and startup acceptance remain open.
 
-## 2.15.38 source candidate
+The 3.3.71 checkpoint corrects deployment client examples and Compose guidance to use the current `/mcp` Streamable HTTP endpoint. The retained `sse` launch selector remains an alias; transport behavior and authentication are unchanged.
 
-Document quality analysis reuses its existing parsed frontmatter and avoids unrelated inline parsing when raw inline text cannot contain a code span. Native parsing remains active for code-bearing text; complete scopes, warnings, locations and ordering are preserved. Seven paired component measurements on representative project documents reduced median CPU by 20.93%; 154 scoped checks pass. These are component results: independent review, package verification, publication and live acceptance remain pending. No reminder deadline or fleet latency guarantee follows.
+The 3.3.70 checkpoint honors query_entries priority sorting before pagination in database-backed queries, shares priority/newest-UTC ordering with file queries, and replaces conditional filter tests with strict real-SDK cases.
 
-## 2.15.37 source candidate
+The 3.3.69 checkpoint rolls back failed pooled SQLite operations before connection reuse and discards handles when rollback fails. Real SQLite regressions cover cross-process writer access, failed-batch atomicity, BaseException cleanup and rollback denial.
 
-WAL validation reuses bounded proof across successful cooperative same-process intent/commit interleaving. A validation lineage and committed-ID bound keep duplicate commits, external changes, eviction and failed writes on the authoritative fallback path when proof is insufficient. The existing 32-journal limit, journal/ID format, locks, permissions and three-fsync ordering are preserved. Independent lock contention, external-process scans and ambiguous materialized-fsync replay semantics remain limits. Independent review, distribution verification, live adoption and publication remain pending; no fleet latency or exactly-once guarantee is claimed.
+The 3.3.68 checkpoint serializes SQLite pool connection setup while preserving queued acquisition timeouts and closing handles after setup failures.
 
-## 2.15.36 source candidate
+The 3.3.67 checkpoint removes repository-specific path abbreviation rules in favor of generic path handling.
 
-PostgreSQL project identity migration completes once per successful storage lifecycle, with serialized concurrent first use and retry after failure or cancellation. Close/reopen resets initialization. Warm scoped project reads avoid repeated migration DDL and retain their scoped lookup; legacy backfill, uniqueness and explicit identity repair remain intact. SDK support, public APIs, schemas and durability are unchanged. Independent review, distribution verification, live adoption and publication remain pending. Append lock contention is a separate performance limitation. Earlier maintenance evidence follows unchanged.
+The 3.3.66 checkpoint applies the same bulk-output path shortening rules regardless of repository layout.
 
-## 2.15.35 publication preparation
+The 3.3.65 checkpoint uses generic path-mapping examples in public documentation.
 
-The WAL append hotfix bounds POSIX validation metadata to 32 journals and eliminates repeated warm history scans. Cold access, external changes, recovery and non-POSIX platforms retain authoritative validation. WAL/ID format, locking, permissions and intent/file/commit fsync ordering are preserved; SDK support, public APIs, schemas and authorization are unchanged.
+The 3.3.64 checkpoint loads bridge exports on demand while preserving the existing public exports and bridge behavior. Full startup memory budgets remain unmet.
 
-Worker source checks pass 119 cases. The coordinator reports its 55-check source rerun passing in 8.86s. These are source-only results: independent hotfix reviews, distribution verification, installed/native checks, live adoption and publication remain pending. The `2.15.34` component history below is retained as earlier evidence.
+The 3.3.63 checkpoint preserves the registered research document name in quality results after rehoming when it identifies the canonical file.
 
-## 2.15.34 candidate status
+The 3.3.62 checkpoint removes a global fake server from document-routing tests to prevent order-dependent failures.
 
-Entry insertion and metric counting are atomic on SQLite and PostgreSQL. Duplicate IDs preserve rows, counters and metric timestamps; metric-write failures roll back the entry. SQLite cancellation retains worker and connection ownership through cleanup. Independent behavioral and quality reviews passed against real SQLite and isolated PostgreSQL databases.
+The 3.3.61 checkpoint isolates append tests from collection-time fake modules so neighboring tests run in either order.
 
-This candidate combines the reviewed `2.15.30` heartbeat, `2.15.31` SQLite and `2.15.32` test repairs. Heartbeats retain durable bindings; SQLite retains WAL through startup and preserves primary errors/cancellation; regression tests enforce genuine identity/reconnect assertions. Public APIs, schema, dependencies and runtime defaults remain unchanged.
+The 3.3.60 checkpoint returns a clear refusal after an identity-changing append retry instead of an internal error, without writing under the altered identity.
 
-Independent component reviews passed 199, 60 and 15 cases respectively. Combined-candidate, installed/native and publication verification are pending. Component checks do not certify every retained client or the separate 3.x redesign; deployed processes require the host's normal upgrade lifecycle.
+The 3.3.59 checkpoint aligns the development test dependencies with the async fixture API used by the test suite.
 
-### 2.15.32 test component
+The 3.3.58 checkpoint handles timestamps whose offsets overflow the UTC date range during priority sorting, using the existing stable invalid-time fallback.
 
-The three original positive journeys retain their semantic assertions and use genuine reconnect and persistence prerequisites with disposable SQLite. Two additional fault-sensitivity cases require incorrect observed project/activity results to fail; a direct script exits with the pytest result. Production runtime behavior is unchanged.
+The 3.3.57 checkpoint corrects a schema test to verify both the patch hash type and its body-hash documentation.
 
-## Maintenance scope
+The 3.3.56 checkpoint orders equal-priority file-backed entries by their full timestamps before applying sparse-log limits.
 
-The `2.15.29` source baseline carries verified-binding recovery after runtime reconstruction, first-call tool-definition loading, nonselecting document metadata updates, atomic PostgreSQL classifier-trigger replacement, and canonical export-policy digest generation. Public arguments and existing storage APIs are unchanged. The planned key-only binding API, migration 008, new receipt guarantees and broader document engine are outside this cut.
+The 3.3.55 checkpoint keeps inline item anchors inside their parent section when applying a scoped text replacement.
 
-Version 2.15.30 stops identity and activity persistence from replaying cached session bindings. Ordinary heartbeat updates preserve the complete binding row, including its timestamp; explicit project selection remains the binding writer. The repair passes 199 scoped source checks, including real SDK auto/legacy calls, sibling isolation, explicit rebind, revocation and deletion. Installed 2.15.30 native and fleet acceptance remains pending; no public argument, API, schema or heartbeat-clock default changes.
+The 3.3.54 checkpoint preserves Unicode separators in untouched fenced content during structured block replacement and header normalization, including unified-diff compilation and patch parsing.
 
-Version 2.15.20 corrects doctor module-origin reporting and removes the obsolete onboarding-directory packaging include. The loaded package directory is distinct from the configured project root; canonical skills remain included from `skills/` and the plugin bundles.
+The 3.3.53 checkpoint preserves Unicode line and paragraph separators in fenced document content during section and frontmatter updates. Existing CRLF normalization is unchanged.
 
-Version 2.15.31 completes a nontransactional schema read on the existing SQLite bootstrap keeper so WAL remains attached across helper connections. Activation errors retain their original identity through cursor and connection cleanup; repeated cancellation drains the opening worker and preserves the original cancellation. Helper transactions, readiness ordering, public APIs, schemas, PRAGMAs, durability settings and inherited runtime defaults are unchanged. This candidate is based on 2.15.29.
+The 3.3.52 checkpoint moves review and agent-card index discovery off the event loop while retaining the cancellation-safe write path.
 
-Controlled historical measurements on the same hardware and genuine fresh empty SQLite stores reduced median setup from 1.879 seconds to 0.265 seconds (7.1x). They do not establish full-suite, 40-minute-command, warm-store or fleet performance. The later failure-only correction measured 0.341 versus 0.361 seconds with host variance; it establishes no additional speedup. The component has 60 independent behavioral passes, with 199 for the carried heartbeat fix. Combined-candidate, installed-package/native-client, fleet and publication checks remain pending.
+The 3.3.51 checkpoint uses UTC for timestamps labeled UTC in generated indexes and reports.
 
-Version 2.15.29 persists the already-verified session root before classifying a project binding. First binding and cross-repository rebinding can then support immediate reads without a second bind, including clients with no configured default repository. Existing authorization, storage and schema contracts are retained.
+The 3.3.50 checkpoint moves research and case-index filesystem work off the event loop and keeps index writes joined through cancellation.
 
-Version 2.15.28 runs the existing SQLite project identity preparation before initialization reports readiness, allowing startup catalog discovery before any project fetch or write. Backfill retains populated project keys when only repository identity is missing, preserving binding generations and timestamps across reopen. Existing normalization, collision handling, legacy fallback, schema, recovery and authority checks remain unchanged.
+The 3.3.49 checkpoint restores research-document tests using isolated MCP session binding, retaining their original assertions.
 
-Version 2.15.27 restores regression fixtures using real persisted project bindings before their original session observations. It changes no runtime authority policy.
+The 3.3.48 checkpoint fixes quality checks selecting a top-level alias over the canonical research document after registration.
 
-Version 2.15.26 forwards the existing read_recent priority_sort flag to both result-limiting paths. False and default preserve database recency or existing file source order, while True retains priority ordering; record membership, pagination, metadata and supplementation gates remain unchanged.
+The 3.3.47 checkpoint aligns the public setup and remote guides with the current 3.x MCP policy. Legacy code removal and old-request rejection remain open.
 
-Version 2.15.25 keeps one idle, nontransactional SQLite connection open until the existing initialization sequence finishes. Helpers retain their own transactions and commits; WAL, synchronous mode, migration ordering and schema are unchanged. Repeated cancellation drains pending open/close ownership, and configuration failures close returned handles while preserving the primary exception. Lazy initialization retains no pool. Local cold-node timings improve in the retained samples; full-suite, warm and fleet performance remain unproved.
+The 3.3.46 checkpoint moves project-health file inventory and stat work off the event loop, while keeping shared readiness state on the event loop.
 
-Version 2.15.24 stops treating valid JSON metadata strings as expression syntax. Comparisons such as `payload <=2048 bytes` and `1 > 2` retain their operators without invented backslashes or quotes. Request healing no longer labels these unchanged values as corrections. Log-delimiter handling, existing size bounds and non-JSON fallback rules remain.
+The 3.3.45 checkpoint reads a research index once per project-health request and reuses registered paths while preserving the full findings.
 
-Version 2.15.23 preserves literal trailing spaces and tabs inside fenced code across section replacements and frontmatter updates. Prose cleanup and final-newline behavior are retained. Persisted regression checks cover backtick and tilde fences, shorter inner fences, Unicode and actual metadata writes.
+The 3.3.44 checkpoint restores project-health tests with isolated native MCP session and real persisted project binding.
 
-Version 2.15.22 corrects the build-backend minimum to setuptools 77.0.3 for its SPDX license metadata.
+The 3.3.43 checkpoint keeps document-quality scans responsive during slow Git and filesystem work for both single and bulk checks, while awaiting the same results and errors.
 
-Version 2.15.21 replaces destructive build-directory cleanup with an isolated tracked-source snapshot. Existing outputs, metadata and source bytes are preserved; same-version output collisions are rejected before effects. Both distributions must pass Twine and the existing private-artifact checks before exclusive publication. The source distribution includes nested Python regression tests and tracked Markdown fixtures, retaining the existing manifest exclusions.
+The 3.3.42 checkpoint restores the changelog end-to-end test using an isolated persisted session and the real request router.
 
-Historical 2.15.29 validation includes real SDK first-bind and cross-repository-rebind cases with SQLite, plus installed-package first-bind and repeated append/read checks against the configured PostgreSQL server profile in both SDK modes. The PostgreSQL checks use no configured default repository, require a resolved verified binding and retain all binding fields without recovery binds. They certify that tested path, not the current candidate; explicit public-profile stdio deployments require separate trusted-runtime-identity verification. Existing server processes need their host's normal restart or reconnect procedure to load an upgrade. Private orchestration configuration, generated agents, templates and runtime state are excluded from the public package.
+The 3.3.41 checkpoint reuses one Git/version observation for a document context-drift scan instead of repeating it for each accepted entry.
+
+The 3.3.40 checkpoint distinguishes clean Git working trees from unavailable Git status when recording document version context.
+
+The 3.3.39 checkpoint keeps managed-document registry updates awaited while moving their blocking SQLite work off the event loop. Isolated contention tests cover both persisted updates and nonfatal lock failures.
+
+The 3.3.38 checkpoint pins the managed-document test client to the current MCP protocol rather than automatic negotiation.
+
+The 3.3.37 checkpoint removes a redundant client process from the recency test harness while retaining a fresh real MCP server and isolated session for each case. Tests use the current protocol explicitly.
+
+The 3.3.36 checkpoint isolates the managed-document test registry to each scenario database. The original test group and persisted registry checks remain intact while avoiding repeated SQLite lock timeouts.
+
+The 3.3.35 checkpoint fixes managed-document edit metrics: edits now pass the document identifier using the registry API, allowing its existing hygiene hashes and flags to update. The original document-change and session-provenance behavior remains intact.
+
+The 3.3.34 checkpoint keeps receipt-only `manage_docs/apply_preview` requests free of automatically injected project arguments. It preserves missing canonical receipt project keys from matching verified binding metadata while keeping explicit target keys and strict scope comparisons intact. Retained rehome execution reloads its source through the existing project context loader, preserving document-directory metadata for the unchanged transaction guards. Explicit caller project selectors still reach the unchanged receipt validator, and other actions and tools retain default-project projection. Identity, response-budget, foreign-recovery and fleet acceptance remain open.
+
+The 3.3.33 checkpoint advertises the package version in current MCP server metadata. The CLI and MCP server both use the existing canonical runtime version, avoiding an empty wire version or a separate CLI version literal. Protocol admission, identity and binding behavior are unchanged; current PostgreSQL reconnection and full release acceptance remain open.
+
+The 3.3.32 checkpoint places the nine database-free receipt codec cases in the core storage regression lane. The original assertions and payload bytes are preserved; shared receipt factories have one reusable location, and live PostgreSQL round trips retain their integration, PostgreSQL, storage and regression markers. Production receipt decoding is unchanged. Source review, foreign recovery and live-release acceptance remain open.
+
+The 3.3.31 checkpoint fixes PostgreSQL preview-receipt persistence: JSONB text is decoded and written through the existing canonical JSON encoder before strict record comparison. Receipt equality, scope checks, fences and literal content remain intact. Regression coverage exercises text and decoded codecs, reordered keys, Unicode, malformed JSON and real PostgreSQL insert/fetch round trips. The isolated PostgreSQL receipt suite passes all 23 cases. Foreign managed-document recovery and live acceptance remain open.
+
+The 3.3.30 checkpoint corrects two adapter descriptions that still implied named legacy protocol support. The adapter supports the current protocol and rejects historical modes; fixed historical identifiers remain rejection discriminants. Executable adapter behavior is unchanged. Binding and integration acceptance remains open.
+
+The 3.3.29 checkpoint explicitly marks the HTTP rejection canary as synthetic test data. Authentication, rejection, no-echo and state-preservation checks are retained. This fixture clarification changes no publication policy or runtime behavior. Current-protocol binding, output, integration and live-release acceptance remain open.
+
+The 3.3.28 checkpoint gives CLI advisory caches one locator per canonical repository, session name and agent. Alternating callers retain their own context, and reset preserves other callers and sibling sessions. Matching older cache files remain readable; corrupt or foreign cache contents cannot supply runtime authority. Genuine separate-process regressions cover retention, reset, shared-directory root isolation and corrupt-cache recovery. Trusted named-session reuse across CLI invocations and live-release acceptance remain open.
+
+The 3.3.27 checkpoint rejects cached CLI context whose saved agent, repository or session name does not match the current caller. Separate-process regressions cover named and default cache isolation, and a current-protocol stdio check verifies live-client survival followed by prompt EOF exit. The shared cache filename can still be overwritten by another caller; independent per-agent cache retention and trusted named-session reuse across CLI invocations remain open. This checkpoint does not resolve those binding or live-release gates.
+
+The 3.3.26 checkpoint removes stale compatibility-table guidance that still implied a supported legacy lane. SDK 1.x, old wire revisions and fallback to legacy mode are unsupported. Compatible SDK 2.x releases remain allowed; verification targets the latest stable SDK and current protocol. Runtime and live-release gates remain open.
+
+The 3.3.25 checkpoint restores secrecy regression checks over captured HTTP server logs and verification receipts. Canary-containing logs and aggregate XML fail closed before unresolved runtime assertions can hide the result. The current-SDK policy and remaining binding, integration and live-release gates are unchanged.
+
+The 3.3.24 checkpoint verifies against MCP SDK 2.3.0 and protocol 2026-07-28 without provisioning SDK 1.x. The matrix derives verdicts from actual test and phase results, checks retired-wire denials, and preserves the public HTTP operator restrictions alongside internal loopback coverage. Stdio binding and authoritative runtime failures remain explicit release gates.
+
+The 3.3.23 checkpoint adds pure registered-project lookup and verified-binding projection helpers. Lookups reject invalid or contradictory selectors without changing persisted data or defaults; projection updates only the matching local session cache. These helpers are not yet wired into operational target resolution. Authorization, resolver integration, backend parity and live acceptance remain open.
+
+The 3.3.22 checkpoint repairs the resolver test fixture to seed bindings through the current SQLite session APIs. A real regression guard verifies persistence, caller isolation and cleanup. All twelve original resolver cases remain intact; the resolver implementation and its authorization, runtime and release gates remain open.
+
+The 3.3.21 checkpoint corrects the authenticated protocol-admission sensitivity test: authentication stays in place while an invalid-wire request bypasses only protocol admission, and the observer detects real identity-state effects. Current transport tests pass; final matrix, output, integration and live acceptance remain pending. The compatibility documentation labels earlier SDK 1.26 support as historical.
+
+The 3.3.20 checkpoint strengthens HTTP verification with populated binding/default snapshots, exercised rejection sensitivity controls, progress-before-completion and server-side cancellation proof. The complete original node mapping and paired neighbor failure fingerprints are retained. The 74 transport tests pass; independent delta reviews, migration-matrix retirement and broader release acceptance remain open.
+
+The 3.3.19 checkpoint serves current Streamable HTTP at /mcp and retires the paired /sse and /messages endpoints and their legacy setting. The existing sse entrypoint remains an alias with endpoint guidance. Origin, bearer, body-size, timeout and application-identity controls remain; real SDK 2.3.0 checks cover discovery, tool calls, POST SSE progress and rejected-request state preservation. Independent reviews remain pending; broader release gates remain open.
+
+The 3.3.18 checkpoint tightens transport regression proof and adds bounded child-process cleanup with forced timeout and cancellation checks. Its behavioral, truth and quality reviews passed; the default-output integration failures remain visible.
+
+The 3.3.17 checkpoint adds current-protocol ingress rejection before application dispatch. Real SDK 2.3.0 stdio discovery, listing and calling pass, including actual Scribe storage/session/file non-effect checks for rejected traffic. This source checkpoint awaits independent reviews; HTTP retirement, bounded output and integrated release validation remain pending.
+
+The 3.3.16 checkpoint removes inherited Python source overrides from clean-room child commands. Installed-wheel probes and Codex projection now resolve the fresh installed package even when the development launcher injects PYTHONPATH. This repairs release verification; current-protocol and integration acceptance remain pending.
+
+The 3.3.15 checkpoint targets the latest MCP SDK, currently 2.3.0, without excluding otherwise compatible SDK 2.x releases solely by minor version. The dependency range remains `mcp>=2.0.0,<3.0`; SDK 1.x and older wire protocols are unsupported. Latest-SDK verification is required; an older-SDK certification matrix is not part of the release. This supersedes the 3.3.14 SDK-minor restriction; current-protocol transport removal and integration gates remain open.
+
+The 3.3.14 checkpoint makes agent/session regression checks enforce real results, isolation, rejection paths, heartbeat and expiry cleanup. The same pytest journeys drive the direct script and propagate assertion failures. Its SDK 2.3.x restriction was superseded in 3.3.15; protocol 2026-07-28 remains the release target, with obsolete protocol and endpoint removal still required.
+
+The 3.3.13 development checkpoint carries the reviewed 2.15.34 maintenance fixes: heartbeat binding preservation, SQLite WAL startup and error cleanup, atomic entry/metric writes, genuine identity and format regressions, and isolated transport-policy tests. Public maintenance APIs and durability defaults are retained. This does not complete the original 3.x authority, output, background, schema or runtime gates.
+
+Version 3.3.12 integrates maintenance 2.15.29. The existing authorized session root is persisted before binding classification so first reads and repository changes retain a resolved binding without recovery binds. The existing identity-upgrade preservation contract and all original 3.x source, output and runtime gates remain.
+
+Version 3.3.11 integrates dev 2.15.28. Existing SQLite project identity preparation runs before catalog readiness. The transactional migration remains the sole identity backfill; removing a duplicate writer preserves already-keyed rows, including NULL repository identities, literal roots and extension data. Fresh, legacy and keyed catalog checks cover both entrypoints and reopen; genuine SDK guards reject startup discovery failures. The original authority, output and release gates remain open.
+
+Version 3.3.10 integrates dev 2.15.27 without replacing the major-line authority or output contracts. Session regression fixtures establish genuine persisted bindings, and fenced-artifact checks assert metadata and attribution effects. The genuine SDK recency fixture remains unchanged.
+
+Version 3.3.9 forwards the existing read_recent priority-sort flag to both limiting paths. False/default preserves database recency and file source order; explicit True retains priority sorting. Record membership, pagination, metadata and supplementation remain unchanged.
+
+Version 3.3.8 stops treating valid JSON metadata strings as expression syntax. Comparisons such as `payload <=2048 bytes` and `1 > 2` retain their original operators without invented backslashes or quotes. Request healing no longer reports these unchanged values as corrections. Log-delimiter handling, existing size bounds and non-JSON fallback rules are retained.
+
+Version 3.3.7 adds an inactive pure projector in the existing formatter dispatcher. Supported previews retain required identifiers, truthful counts, bounded UTF-8 excerpts with hashes, explicit omissions and same-page full-detail continuation. The existing budget manager checks complete modern and legacy MCP envelopes against 2 KiB. No production caller is activated; schema, producer and transport integration remain pending.
+
+Version 3.3.6 requires setuptools 77.0.3 or newer to build its SPDX license metadata. It retains the accounting repair from 3.3.5, which measures complete response envelopes as compact JSON UTF-8 bytes, including SDK aliases, text, structured content, nested keys and metadata. The existing budget helper reports its whole returned response, including accounting and warning fields; token estimates remain heuristic. The formatter delegates to the same measurement owner. This is an accounting repair, not final default-response size enforcement or runtime certification.
+
+Version 3.3.4 adds 78 regression cases for complete default-response size, honest envelope accounting, explicit full detail, preserved control facts and same-page continuation. This is a test-first checkpoint with expected contract failures. It does not implement or certify the bounded response contract; implementation, source integration and affected-client verification remain pending.
+
+Version 3.3.3 adds `runtime_identity` to Doctor, reporting the loaded package version, package and Doctor module origins, and process ID. It reads the running package, not the configured repository version, and preserves deferred inventory collection. These observed diagnostics help identify a candidate; they do not attest source integrity or complete affected-client acceptance.
+
+Version 3.3.2 restores consumer-agnostic Doctor bridge hygiene through existing YAML manifest discovery, retaining low severity, nonblocking warnings and runtime-plugin presence semantics. Deployment guidance no longer assumes a private consumer. This is a source repair; integration, publication and live acceptance remain pending.
+
+Version 3.3.1 restores existing-project classification when a verified project's progress log is empty or rotated and baseline hashes are absent. The reader passes its already-resolved progress path to the existing classifier. This is a source repair; publication and live acceptance remain pending.
+
+Version 3.3.0 adds SQLite persistence for bounded background-operation receipts. Admission checks global and project capacity atomically; duplicate requests share a project-scoped idempotency key. Claims and transitions check versions and fencing tokens, and reopening storage reconstructs nonterminal receipts and capacity. Scheduling, PostgreSQL parity and live acceptance remain pending.
+
+Version 3.2.0 adds the abstract `StorageBackend.clear_session_project` API. The storage contract preserves persisted generations across clear and rebind, checks stale expectations before effects, and keeps caller authorization in the request layer. Concrete backend execution and live binding acceptance remain pending.
+
+Version 3.1.1 clarifies that apply_patch checks a SHA-256 of the document body without YAML frontmatter. The tool schema, help and stale-source error now explain how to reuse extra.patch_source_hash from a fresh dry run. Validation predicates, reason codes and stale-write protections are unchanged.
+
+Version 3.1.0 adds the pure call-timing recorder and envelope model. It validates finite phase durations and same-stage aggregates before recorder mutation, preserves fixed phase ordering and reports honest unaccounted time with strict latency thresholds. Consumer instrumentation and integrated latency validation remain pending.
+
+Version 3.0.6 reuses canonical anchor offsets within each section helper operation. Extraction, snapshots, append and replacement collect Markdown scopes once per unchanged input. The reuse is local to the operation; changed text receives fresh offsets. Existing fenced-artifact and stale-write protections are retained.
+
+Version 3.0.5 excludes fenced literal markers from section targeting, boundary detection, CAS duplicate checks, section inspection and error suggestions. Anchored append and replacement preserve fenced JSON/Markdown and neighboring headings and separators. The repair reuses existing Markdown scopes, including fallback handling for fence type, delimiter length and unclosed fences. Original CAS positive and stale-write denial behavior is retained.
+
+Version 3.0.4 leaves the caller's repository and state-path environment unchanged when the probe module is imported. Explicit probe execution applies missing defaults before binding and preserves caller-supplied values. This prevents probe collection from changing unrelated callers' repository identity.
+
+Version 3.0.2 builds from disposable tracked source, preserving existing artifacts and source files. It refuses same-version output collisions and includes nested tests in source archives. Plugin synchronization, metadata/README validation and archive privacy checks run before copying the new artifacts to the requested output directory.
+
+Version 3.0.1 holds a configured SQLite connection for schema bootstrap to reduce repeated last-connection teardown, and closes newly created connections when configuration fails. Existing schema checks, commits, durability settings and initialization ordering are retained.
+
+Version 3.0.0 introduced the Doctor default change: ordinary calls retain diagnostics and skip physical/logical inventory collection. Callers requiring the existing full v1 report must pass `reconciliation="full"`. Deferred results expose a null report and explicit `not_collected` metadata; full results preserve existing availability limits. The compatibility matrix and usage guide document migration.
+
+This checkpoint is not a completed release or fleet rollout. Broader binding/schema work, integrated validation and actual failing-peer acceptance remain open. Public stdio validation is required if it is the affected peer's effective path. The 2.15.x maintenance candidate remains separate.
+
+## Earlier checkpoint repairs
+
+Version 2.15.19 corrects doctor module-origin reporting and repairs the existing document-test setup through real SDK ingress,
+persisted caller bindings, and canonical metadata readback. All 53 original cases
+pass with their assertions retained. Invalid actions retain both consumer and RPC
+rejection checks; dependency faults still exercise partial-registration outcomes.
+This is correctness evidence, not a performance or fleet certification. Broader
+integration, public stdio, and actual peer acceptance remain open.
+
+Version 2.15.17 carries the reviewed nonselecting metadata correction into this
+larger development branch. Document registration refreshes existing stored
+metadata and cache without changing caller or sibling project selection.
+Remaining integration failures, the planned binding/schema work, public stdio
+and actual peer acceptance remain release blockers. No publication or live
+checkout update is implied.
+
+Version 2.15.13 removes project-selection writes from document metadata updates.
+Creating, editing, registering, or rehoming a document preserves the caller's
+default project and sibling session bindings. Existing authority checks remain.
+This candidate has not been promoted to the fleet. Internal-profile SDK canaries
+pass; public-profile stdio binding and actual fleet acceptance remain open.
+
+Version 2.15.12 reuses the canonical export-policy digest during document creation.
+Equivalent grant lists receive the same digest in either order, while emitted
+metadata order, document text, default-private behavior, and authority checks
+remain unchanged.
+
+Version 2.15.11 preserves complete bug and security report narratives during
+metadata healing. Long descriptions, Unicode, line breaks, and code fences retain
+their text; ordinary metadata sanitization and length limits remain enforced.
+
+Version 2.15.10 preserves SQLite project and session extensions during canonical
+identity upgrades, including typed values, column definitions, indexes, views,
+and triggers. Legacy projects receive repository identities before startup indexes
+are created. Project deletion and document metadata updates retain sibling
+project data when labels are ambiguous.
+
+Version 2.15.9 verifies project reads against the current caller binding and canonical
+repository identity. Advisory caches and compatibility labels cannot authorize a
+project selection; warm reads recheck the stored binding.
+
+Version 2.15.8 loads tool definitions before validating a first call that precedes
+tool discovery. Unknown tools and invalid arguments remain refused.
+
+Version 2.15.7 preserves literal whitespace inside fenced artifacts across section
+and frontmatter updates while retaining prose whitespace cleanup.
+
+Version 2.15.6 makes PostgreSQL project deletion atomic. Ambiguous names refuse
+deletion, and concurrent same-name projects retain their data and session context.
+
+Version 2.15.5 strengthens binding recovery across reconnects while retaining
+verified caller and repository scope.
+
+Version 2.15.4 removes the obsolete onboarding-directory packaging rule.
+Canonical onboarding and integration skills remain included from `skills/`
+and the shipped plugin bundles.
+
+Version 2.15.3 replaces a workstation-specific checkout path in the isolated
+validation runbook with a portable placeholder.
+
+Version 2.15.2 reduces repository dependency-scan work. Excluded build and cache
+directories are pruned before traversal, and import extraction visits AST
+statement containers without walking unrelated expression subtrees. Dependency
+graphs, breadth-first import order, scan limits, and symlink behavior are retained.
+
+Version 2.15.1 replaces the PostgreSQL session-binding classifier trigger in one
+atomic batch. Concurrent binding writers retain canonical project classification
+through startup, including databases upgraded from the legacy binding schema.
+Release checks also handle normal TCP cleanup after a legacy SSE server stops
+and use explicit synthetic credential fixtures.
 
 ## Public contract
 
@@ -127,7 +298,7 @@ Public docs must keep these runtime truths aligned with current source:
 - Managed-doc hygiene behavior is public release truth: scaffold-aware `quality_check`, grouped `project_health` signals, project-local managed-doc preflight archives, centralized `edit_file` backups, canonical research artifact naming, and stale index-backup cleanup.
 - Changelog/version memory behavior is public release truth: project `CHANGELOG.md` is curated source, `.scribe/docs/GLOBAL_CHANGELOG.md` is derived by preview/apply reconciliation, version context is advisory observed evidence, and malformed changelog escaped-newline content is a blocking quality failure.
 - Missing current-version changelog coverage is a blocking warning (`SCF_CHANGELOG_CURRENT_VERSION_MISSING`) surfaced by `quality_check`, reminders, and `project_health` quality digests.
-- v2.7.1 keeps the fail-closed provenance guard for changelog/global reconciliation, deterministic document topology, metadata scan/repair, quality handoff gates, agent-ready quality-check summaries/actions, bulk managed-doc checks, sanitized downstream export manifests, and governed case-registry closeout for resolved fixes.
+- The public release line retains the fail-closed provenance guard for changelog/global reconciliation, deterministic document topology, metadata scan/repair, quality handoff gates, agent-ready quality-check summaries/actions, bulk managed-doc checks, sanitized downstream export manifests, and governed case-registry closeout for resolved fixes.
 - Fast same-binding `set_project` reuse, queryable runtime telemetry, append-entry phase timing, physical/logical reconciliation diagnostics, JSON probe output, same-server root comparison, clean success-path timing logs, and background telemetry drain behavior are public runtime truth for this release line.
 - Bug/security case reports are governed repo-root documents; `open_bug`/`open_security` expose follow-up handles and `manage_docs` resolves those reports without dev-plan name guessing.
 - Scribe-owned write barriers, owner-only Postgres backup/restore custody, sparse `read_recent` progress-log supplementation, and remote blocking for local operator-only tools are public runtime safety behavior.
@@ -149,6 +320,8 @@ If a path is workstation-specific or runtime-generated, it is not public guidanc
 Public docs should describe only shipped plugin/bridge surfaces:
 
 - Core runtime/plugin framework in `src/scribe_mcp/bridges/**`
+- Tracked onboarding and integration guides in `skills/**`
+- Generic Claude and Codex plugin bundles in `.claude-plugin/` and `.codex-plugin/`
 
 Do not present local manifests, local bridge config, unpromoted generated outputs, or local operator adapters as shipped public surface.
 
@@ -159,3 +332,5 @@ Before publishing guidance, confirm all referenced files are:
 1. Tracked in the repo
 2. Part of shipped package/manifests or public docs/examples
 3. Not runtime-generated and not workstation-specific
+
+Reconnect hardening recovers scope from the persisted binding, rejects caller-supplied session identity as authority, and preserves legitimate reconstructed sessions. Public path validation and credential-shaped test fixtures remain intact.

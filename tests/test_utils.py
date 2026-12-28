@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import shutil
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import pytest_asyncio
+
+from test_get_project_integration import verified_reader_context
+from scribe_mcp.shared.execution_context import RouterContextManager
+from scribe_mcp.state.agent_manager import AgentContextManager
 
 from scribe_mcp.state.manager import StateManager
 from scribe_mcp.config.settings import settings
@@ -42,32 +49,48 @@ def test_clean_meta_value_replaces_newlines_and_pipes():
     assert _clean_meta_value("line1\nline2|x") == "line1 line2 x"
 
 
-async def _isolated_set_project_state(tmp_path: Path, monkeypatch) -> tuple[StateManager, str]:
+@pytest_asyncio.fixture
+async def isolated_project_state(tmp_path: Path, monkeypatch, test_agent):
+    """Exercise real ephemeral storage and persisted caller binding, without global fallback."""
     state_manager = StateManager(path=tmp_path / "state.json")
-    monkeypatch.setattr(set_project.server_module, "state_manager", state_manager)
-    monkeypatch.setattr(set_project.server_module, "storage_backend", None)
-
+    storage = state_manager._storage_backend
+    router = RouterContextManager(storage_backend=storage)
     prior_name = f"prior-project-{uuid.uuid4().hex[:8]}"
     prior_root = tmp_path / "prior-root"
-    prior_root.mkdir()
-    await state_manager.set_current_project(
-        prior_name,
-        {
-            "name": prior_name,
-            "root": str(prior_root),
-            "progress_log": str(prior_root / "PROGRESS_LOG.md"),
-        },
-    )
+    (prior_root / ".git").mkdir(parents=True)
+    session_id = "utils-current-session"
+    try:
+        await storage.setup()
+        await storage.upsert_session(
+            session_id=session_id, repo_root=str(prior_root), agent_id=test_agent, mode="project",
+        )
+        await state_manager.set_current_project(
+            prior_name,
+            {"name": prior_name, "root": str(prior_root),
+             "progress_log": str(prior_root / "PROGRESS_LOG.md")},
+            session_id=session_id, mirror_global=False,
+        )
+        monkeypatch.setattr(set_project.server_module, "state_manager", state_manager)
+        monkeypatch.setattr(set_project.server_module, "storage_backend", storage)
+        monkeypatch.setattr(set_project.server_module, "router_context_manager", router)
+        monkeypatch.setattr(
+            set_project.server_module, "agent_context_manager", AgentContextManager(storage, state_manager),
+        )
+        context = await verified_reader_context(
+            storage, router, prior_root, session_id, test_agent, prior_name,
+        )
+        yield state_manager, prior_name, session_id, router, context
+    finally:
+        await storage.close()
 
-    real_set_current_project = state_manager.set_current_project
 
-    async def _set_current_project(name, project_data=None, **kwargs):
-        kwargs["agent_id"] = None
-        kwargs["skip_upsert"] = False
-        return await real_set_current_project(name, project_data, **kwargs)
-
-    monkeypatch.setattr(state_manager, "set_current_project", _set_current_project)
-    return state_manager, prior_name
+@contextmanager
+def _caller_context(router, context):
+    token = router.set_current(context)
+    try:
+        yield
+    finally:
+        router.reset(token)
 
 
 async def _no_slug_collision(_name: str, _backend, _repo_root: Path):
@@ -76,93 +99,121 @@ async def _no_slug_collision(_name: str, _backend, _repo_root: Path):
 
 @pytest.mark.asyncio
 @pytest.mark.regression
-async def test_set_project_accepts_exact_council_workspace_root(
+@pytest.mark.parametrize("marker_name", [".git", ".scribe"])
+async def test_set_project_accepts_exact_generic_repository_root(
     tmp_path: Path,
     monkeypatch,
+    isolated_project_state,
+    test_agent,
+    marker_name: str,
 ):
-    state_manager, _prior_name = await _isolated_set_project_state(tmp_path, monkeypatch)
-    monkeypatch.setattr(set_project, "_check_slug_collision", _no_slug_collision)
+    state_manager, _prior_name, session_id, router, initial_context = isolated_project_state
+    with _caller_context(router, initial_context):
+        monkeypatch.setattr(set_project, "_check_slug_collision", _no_slug_collision)
 
-    workspace_root = tmp_path / "council-workspace"
-    marker = workspace_root / ".council" / "council.yaml"
-    marker.parent.mkdir(parents=True)
-    marker.write_text("council: test\n", encoding="utf-8")
-    project_name = f"council-workspace-{uuid.uuid4().hex[:8]}"
+        workspace_root = tmp_path / "generic-repository"
+        (workspace_root / marker_name).mkdir(parents=True)
+        project_name = f"generic-repository-{uuid.uuid4().hex[:8]}"
 
-    result = await set_project.set_project(
-        agent="test_agent",
-        name=project_name,
-        root=str(workspace_root),
-        format="structured",
-    )
+        result = await set_project.set_project(
+            agent=test_agent,
+            name=project_name,
+            root=str(workspace_root),
+            format="structured",
+        )
 
-    assert result["ok"] is True
-    assert Path(result["project"]["root"]).resolve() == workspace_root.resolve()
-    assert result["root_authorization"]["authorization_mode"] == "first_party"
-    assert result["root_authorization"]["authority_source"] == "explicit_local_repo_root"
-    assert result["root_authorization"]["reason_code"] == "first_party_explicit_local_repo_root"
-    assert result["root_authorization"]["skip_validation_requested"] is False
-    assert result["root_authorization"]["compatibility_override_used"] is False
-    progress_log = Path(result["project"]["progress_log"]).resolve()
-    assert progress_log.name == "PROGRESS_LOG.md"
-    assert progress_log.parent.parent == (workspace_root / settings.dev_plans_base).resolve()
-    assert (await state_manager.load()).current_project == project_name
+        assert result["ok"] is True
+        assert Path(result["project"]["root"]).resolve() == workspace_root.resolve()
+        assert result["root_authorization"]["authorization_mode"] == "first_party"
+        assert result["root_authorization"]["authority_source"] == "explicit_local_repo_root"
+        assert result["root_authorization"]["reason_code"] == "first_party_explicit_local_repo_root"
+        assert result["root_authorization"]["skip_validation_requested"] is False
+        assert result["root_authorization"]["compatibility_override_used"] is False
+        progress_log = Path(result["project"]["progress_log"]).resolve()
+        assert progress_log.name == "PROGRESS_LOG.md"
+        assert progress_log.parent.parent == (workspace_root / settings.dev_plans_base).resolve()
+        binding = await state_manager._storage_backend.get_session_project(session_id)
+        assert binding is not None
+        assert binding.project_name == project_name
+        assert binding.canonical_repo_root == str(workspace_root.resolve())
+        router = set_project.server_module.router_context_manager
+        context = await verified_reader_context(
+            state_manager._storage_backend, router, workspace_root, session_id, test_agent, project_name,
+        )
+        with _caller_context(router, context):
+            assert (await state_manager.load()).current_project == project_name
 
 
 @pytest.mark.asyncio
 @pytest.mark.regression
-async def test_set_project_rejects_bare_council_workspace_marker(
+@pytest.mark.parametrize("with_config", [False, True], ids=["bare", "exact-private-marker"])
+async def test_set_project_rejects_private_council_marker(
     tmp_path: Path,
     monkeypatch,
+    isolated_project_state,
+    test_agent,
+    with_config: bool,
 ):
-    state_manager, prior_name = await _isolated_set_project_state(tmp_path, monkeypatch)
+    state_manager, prior_name, session_id, router, initial_context = isolated_project_state
+    with _caller_context(router, initial_context):
+        prior_binding = await state_manager._storage_backend.get_session_project(session_id)
 
-    workspace_root = tmp_path / "bare-council-workspace"
-    (workspace_root / ".council").mkdir(parents=True)
-    project_name = f"bare-council-workspace-{uuid.uuid4().hex[:8]}"
+        workspace_root = tmp_path / "bare-council-workspace"
+        (workspace_root / ".council").mkdir(parents=True)
+        if with_config:
+            (workspace_root / ".council" / "council.yaml").write_text(
+                "council: private\n", encoding="utf-8"
+            )
+        project_name = f"bare-council-workspace-{uuid.uuid4().hex[:8]}"
 
-    result = await set_project.set_project(
-        agent="test_agent",
-        name=project_name,
-        root=str(workspace_root),
-        format="structured",
-    )
+        result = await set_project.set_project(
+            agent=test_agent,
+            name=project_name,
+            root=str(workspace_root),
+            format="structured",
+        )
 
-    assert result["ok"] is False
-    assert result["reason_code"] == "explicit_root_not_local_repo"
-    assert (await state_manager.load()).current_project == prior_name
-    assert not (workspace_root / settings.dev_plans_base / project_name).exists()
-    assert not (workspace_root / ".scribe").exists()
+        assert result["ok"] is False
+        assert result["reason_code"] == "explicit_root_not_local_repo"
+        assert (await state_manager.load()).current_project == prior_name
+        assert await state_manager._storage_backend.get_session_project(session_id) == prior_binding
+        assert not (workspace_root / settings.dev_plans_base / project_name).exists()
+        assert not (workspace_root / ".scribe").exists()
 
 
 @pytest.mark.asyncio
 @pytest.mark.regression
-async def test_set_project_rejects_nested_path_below_council_workspace_root(
+@pytest.mark.parametrize("marker_name", [".git", ".scribe"])
+async def test_set_project_rejects_nested_path_below_generic_repository_root(
     tmp_path: Path,
     monkeypatch,
+    isolated_project_state,
+    test_agent,
+    marker_name: str,
 ):
-    state_manager, prior_name = await _isolated_set_project_state(tmp_path, monkeypatch)
+    state_manager, prior_name, session_id, router, initial_context = isolated_project_state
+    with _caller_context(router, initial_context):
+        prior_binding = await state_manager._storage_backend.get_session_project(session_id)
 
-    workspace_root = tmp_path / "council-workspace"
-    marker = workspace_root / ".council" / "council.yaml"
-    nested_root = workspace_root / "nested" / "child"
-    marker.parent.mkdir(parents=True)
-    marker.write_text("council: test\n", encoding="utf-8")
-    nested_root.mkdir(parents=True)
-    project_name = f"nested-council-workspace-{uuid.uuid4().hex[:8]}"
+        workspace_root = tmp_path / "generic-repository"
+        nested_root = workspace_root / "nested" / "child"
+        (workspace_root / marker_name).mkdir(parents=True)
+        nested_root.mkdir(parents=True)
+        project_name = f"nested-generic-repository-{uuid.uuid4().hex[:8]}"
 
-    result = await set_project.set_project(
-        agent="test_agent",
-        name=project_name,
-        root=str(nested_root),
-        format="structured",
-    )
+        result = await set_project.set_project(
+            agent=test_agent,
+            name=project_name,
+            root=str(nested_root),
+            format="structured",
+        )
 
-    assert result["ok"] is False
-    assert result["reason_code"] == "explicit_root_not_local_repo"
-    assert (await state_manager.load()).current_project == prior_name
-    assert not (workspace_root / settings.dev_plans_base / project_name).exists()
-    assert not (nested_root / ".scribe").exists()
+        assert result["ok"] is False
+        assert result["reason_code"] == "explicit_root_not_local_repo"
+        assert (await state_manager.load()).current_project == prior_name
+        assert await state_manager._storage_backend.get_session_project(session_id) == prior_binding
+        assert not (workspace_root / settings.dev_plans_base / project_name).exists()
+        assert not (nested_root / ".scribe").exists()
 
 
 @pytest.mark.asyncio
@@ -380,43 +431,60 @@ async def test_validate_project_paths_allows_same_repo_canonical_alias(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_state_manager_db_persistence_without_state_file_writes(tmp_path: Path):
-    state_file = tmp_path / "state.json"
-    db_file = state_file.with_suffix(".db")
-    manager = StateManager(path=state_file)
+async def test_state_manager_db_persistence_without_state_file_writes(
+    tmp_path: Path, isolated_project_state, test_agent,
+):
+    manager, _prior_name, session_id, router, initial_context = isolated_project_state
+    with _caller_context(router, initial_context):
+        state_file = tmp_path / "state.json"
+        db_file = state_file.with_suffix(".db")
+        root = tmp_path / "prior-root"
+        final_state = await manager.set_current_project(
+            "proj1",
+            {"name": "proj1", "root": str(root), "progress_log": str(root / "log")},
+            session_id=session_id, mirror_global=False,
+        )
+        assert final_state.session_projects[session_id]["name"] == "proj1"
+        binding = await manager._storage_backend.get_session_project(session_id)
+        assert binding is not None and binding.project_name == "proj1"
+        assert db_file.exists()
+        assert not state_file.exists()
 
-    final_state = await manager.set_current_project(
-        "proj1",
-        {"name": "proj1", "root": ".", "progress_log": "./log"},
-    )
-    assert final_state.current_project == "proj1"
-    assert db_file.exists()
-    assert not state_file.exists()
-
-    loaded = await manager.load()
-    assert loaded.current_project == "proj1"
+        # Reopen the actual database: persistence is independent of process caches.
+        reloaded = StateManager(path=state_file)
+        try:
+            assert await reloaded._storage_backend.get_session_project(session_id) == binding
+            router = set_project.server_module.router_context_manager
+            context = await verified_reader_context(
+                reloaded._storage_backend, router, root, session_id, test_agent, "proj1",
+            )
+            with _caller_context(router, context):
+                loaded = await reloaded.load()
+            assert loaded.current_project == "proj1"
+            assert loaded.session_projects[session_id]["project_key"] == binding.project_key
+        finally:
+            await reloaded._storage_backend.close()
 
 
 @pytest.mark.asyncio
-async def test_state_manager_session_project_does_not_overwrite_global(tmp_path: Path):
-    state_file = tmp_path / "state.json"
-    manager = StateManager(path=state_file)
-
-    await manager.set_current_project(
-        "proj1",
-        {"name": "proj1", "root": ".", "progress_log": "./log"},
-    )
-
-    # Register the session in scribe_sessions before binding a project to it —
-    # the FK constraint on session_projects requires the session row to exist first.
-    await manager._storage_backend.upsert_session(session_id="session-1", mode="project")
-
-    updated = await manager.set_current_project(
-        "proj2",
-        {"name": "proj2", "root": ".", "progress_log": "./log2"},
-        session_id="session-1",
-        mirror_global=False,
-    )
-
-    assert updated.current_project == "proj1"
-    assert updated.session_projects["session-1"]["name"] == "proj2"
+async def test_state_manager_session_project_does_not_overwrite_other_session(
+    tmp_path: Path, isolated_project_state,
+):
+    manager, prior_name, caller_session_id, router, initial_context = isolated_project_state
+    with _caller_context(router, initial_context):
+        root = tmp_path / "prior-root"
+        prior_binding = await manager._storage_backend.get_session_project(caller_session_id)
+        await manager._storage_backend.upsert_session(
+            session_id="session-1", repo_root=str(root), mode="project",
+        )
+        updated = await manager.set_current_project(
+            "proj2",
+            {"name": "proj2", "root": str(root), "progress_log": str(root / "log2")},
+            session_id="session-1", mirror_global=False,
+        )
+        assert updated.current_project == prior_name
+        assert updated.session_projects["session-1"]["name"] == "proj2"
+        assert await manager._storage_backend.get_session_project(caller_session_id) == prior_binding
+        sibling_binding = await manager._storage_backend.get_session_project("session-1")
+        assert sibling_binding is not None and sibling_binding.project_name == "proj2"
+        assert sibling_binding.project_key != prior_binding.project_key
