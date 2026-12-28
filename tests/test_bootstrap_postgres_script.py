@@ -56,8 +56,8 @@ class _FakeSchemaConn:
 
     async def fetchval(self, query: str, *args: object) -> object:
         self.queries.append((query, args))
-        # The pg_trgm probe asks whether public is usable.
-        return True if "has_schema_privilege" in query else None
+        # The pg_trgm probe names the schema to install into.
+        return "public" if "has_schema_privilege" in query else None
 
     async def close(self) -> None:
         self.closed = True

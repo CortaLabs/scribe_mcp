@@ -117,6 +117,24 @@ The only named legacy compatibility lane is `mcp==1.26.0` with protocol `2025-11
 
 If you already manage environment variables another way, mirror the values from `.env` into your own secret/config system instead of sourcing the file directly.
 
+### PostgreSQL: where `pg_trgm` is installed
+
+A database holds one `pg_trgm` extension. Scribe installs it into `public` when that schema exists and the connecting role has `USAGE` on it, and otherwise into the Scribe schema being started. An existing installation is never moved. The bootstrap script checks its own superuser connection, so also make sure the application role can use `public` if other Scribe schemas are to share the extension.
+
+Some databases have `pg_trgm` inside one Scribe schema. There, every other Scribe schema fails to start with `operator class "gin_trgm_ops" does not exist`. To check:
+
+```sql
+SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_trgm';
+```
+
+If the result is a Scribe schema rather than `public`, move the extension. First make a backup of the database, and stop every Scribe server that uses it: none may run meanwhile. Then run, as a superuser (or as the extension's owner, if that role has `CREATE` on `public`):
+
+```sql
+ALTER EXTENSION pg_trgm SET SCHEMA public;
+```
+
+The move helps only when the Scribe roles have `USAGE` on `public`. Where `public` cannot be used, a second Scribe schema cannot use the extension of the first one; Scribe adds no grants.
+
 ## 3. Fast local-only path: standalone SQLite
 
 If you just want to try Scribe on one machine without provisioning Postgres, explicit standalone SQLite is supported:
