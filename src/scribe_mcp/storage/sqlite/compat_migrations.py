@@ -131,7 +131,7 @@ def migrate_add_docs_json_column_sync(*, connect_fn: ConnectFn, logger: Any) -> 
         with tolerate_existing_column("docs_json"):
             conn.execute("ALTER TABLE scribe_projects ADD COLUMN docs_json TEXT;")
             conn.commit()
-        logger.info("Successfully added docs_json column to scribe_projects table")
+            logger.info("Successfully added docs_json column to scribe_projects table")
         return True
     except Exception as e:
         logger.error(f"Failed to add docs_json column: {e}")
