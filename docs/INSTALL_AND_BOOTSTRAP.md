@@ -127,7 +127,7 @@ Some databases have `pg_trgm` inside one Scribe schema. There, every other Scrib
 SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_trgm';
 ```
 
-If the result is a Scribe schema rather than `public`, move the extension. First make a backup of the database, and stop every Scribe server that uses it: none may run meanwhile. Then run, as a superuser (or as the extension's owner, if that role has `CREATE` on `public`):
+If the result is a Scribe schema rather than `public`, move the extension. First make a backup of the database, and stop every Scribe server that uses it: none may run meanwhile. Then run, as a superuser:
 
 ```sql
 ALTER EXTENSION pg_trgm SET SCHEMA public;
