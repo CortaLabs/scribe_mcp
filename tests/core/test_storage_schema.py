@@ -313,7 +313,7 @@ def test_sqlite_reopen_reclassifies_semantically_forged_binding(tmp_path: Path) 
                 "binding_state, binding_state_reason, updated_at FROM session_projects;"
             ).fetchall()
         }
-        assert rows["s-forged"][:5] == ("alpha", "pk-alpha", 100, "resolved", None)
+        assert rows["s-forged"][:5] == ("alpha", None, 100, "unresolved", "project_key_mismatch")
         assert rows["s-valid"][:5] == ("alpha", "pk-alpha", 7, "resolved", None)
     finally:
         conn.close()
@@ -919,7 +919,7 @@ def test_sqlite_identity_raw_delete_cleanup_and_sibling_isolation(
                 assert rows['s-1']['binding_generation'] == 9
                 assert rows['s-1']['project_name'] == ('shared' if sibling_remains else None)
                 assert rows['s-1']['binding_state_reason'] == (
-                    'project_identity_zero_matches' if sibling_remains else 'project_name_absent')
+                    'project_key_missing' if sibling_remains else 'project_name_absent')
                 assert rows['s-null']['project_name'] == ('shared' if sibling_remains else None)
                 assert rows['s-null']['binding_generation'] == (5 if sibling_remains else 6)
                 agents = {row['agent_id']: dict(row) for row in conn.execute('SELECT * FROM agent_projects')}
@@ -2186,3 +2186,542 @@ def test_sqlite_identity_mixed_keyed_nullable_identity_survives_backfill(tmp_pat
             finally:
                 await reopened.close()
     asyncio.run(journey())
+
+
+# --- SQLite binding rule: the supplied project key decides ---------------------
+# Same rule and order of cases as PostgreSQL migration 008. The SQLite table
+# CHECK runs before the trigger, so every write here carries a state and reason
+# the CHECK accepts; the trigger then replaces them.
+
+_B_HOME = "/fixture/repo"
+_B_AWAY = "/fixture/away"
+_B_COLUMNS = (
+    "session_id, project_name, project_key, binding_generation, "
+    "binding_state, binding_state_reason, updated_at"
+)
+_B_PROJECTS = (
+    ("same", _B_HOME, "pk-same-home"),
+    ("same", _B_AWAY, "pk-same-away"),
+    ("away", _B_AWAY, "pk-away"),
+    ("home", _B_HOME, "pk-home"),
+)
+
+
+def _binding_setup(path: Path) -> None:
+    async def body() -> None:
+        storage = SQLiteStorage(path)
+        try:
+            await storage.setup()
+        finally:
+            await storage.close()
+
+    asyncio.run(body())
+
+
+def _binding_connect(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(path, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def _binding_db(tmp_path: Path, *sessions: str) -> tuple[Path, sqlite3.Connection]:
+    path = tmp_path / "binding.db"
+    _binding_setup(path)
+    conn = _binding_connect(path)
+    for name, root, key in _B_PROJECTS:
+        conn.execute(
+            "INSERT INTO scribe_projects (name, repo_root, project_key, progress_log_path) "
+            "VALUES (?, ?, ?, '/fixture/log.md')",
+            (name, root, key),
+        )
+    _binding_sessions(conn, *sessions)
+    return path, conn
+
+
+def _binding_sessions(conn: sqlite3.Connection, *sessions: str) -> None:
+    conn.executemany(
+        "INSERT INTO scribe_sessions (session_id, repo_root) VALUES (?, ?)",
+        [(session, _B_HOME) for session in sessions],
+    )
+
+
+def _binding_row(conn: sqlite3.Connection, session: str) -> tuple:
+    return tuple(conn.execute(
+        f"SELECT {_B_COLUMNS} FROM session_projects WHERE session_id = ?", (session,)
+    ).fetchone())
+
+
+def _outcome_of(conn: sqlite3.Connection, session: str) -> tuple:
+    """(name, key, state, reason, generation)."""
+    row = _binding_row(conn, session)
+    return (row[1], row[2], row[4], row[5], row[3])
+
+
+def _bind_row(conn: sqlite3.Connection, session: str, name, key=None) -> tuple:
+    state, reason = ("resolved", None) if key is not None else ("unresolved", "written")
+    conn.execute(
+        "INSERT INTO session_projects (session_id, project_name, project_key, "
+        "binding_state, binding_state_reason) VALUES (?, ?, ?, ?, ?)",
+        (session, name, key, state, reason),
+    )
+    return _outcome_of(conn, session)
+
+
+def _write_row(conn: sqlite3.Connection, session: str, **changes) -> tuple:
+    """Update only the named columns, plus whatever state the CHECK requires."""
+    if "project_key" in changes:
+        key = changes["project_key"]
+    else:
+        key = _binding_row(conn, session)[2]
+    changes.setdefault("binding_state", "resolved" if key is not None else "unresolved")
+    changes.setdefault("binding_state_reason", None if key is not None else "written")
+    assignments = ", ".join(f"{column} = ?" for column in changes)
+    conn.execute(
+        f"UPDATE session_projects SET {assignments} WHERE session_id = ?",
+        (*changes.values(), session),
+    )
+    return _outcome_of(conn, session)
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_binding_supplied_key_must_match_one_project_and_its_name(tmp_path: Path) -> None:
+    cases = {
+        # session id: (name, supplied key, stored key, reason)
+        "s-away": ("same", "pk-same-away", "pk-same-away", None),
+        "s-home": ("same", "pk-same-home", "pk-same-home", None),
+        "s-wrong-name": ("same", "pk-away", None, "project_key_mismatch"),
+        "s-unknown": ("same", "pk-nowhere", None, "project_key_mismatch"),
+        "s-padded": ("away", " pk-away ", None, "project_key_mismatch"),
+        "s-other-case": ("SAME", "pk-same-home", None, "project_key_mismatch"),
+        "s-padded-name": (" same ", "pk-same-home", None, "project_key_mismatch"),
+        "s-unnamed": (None, "pk-away", None, "project_name_absent"),
+        # Name only: the session root alone, never another root.
+        "s-name": ("same", None, "pk-same-home", None),
+        "s-name-away": ("away", None, None, "project_identity_zero_matches"),
+    }
+    _, conn = _binding_db(tmp_path, *cases, "s-blank")
+    for session, (name, supplied, stored, reason) in cases.items():
+        state = "resolved" if stored else "unresolved"
+        assert _bind_row(conn, session, name, supplied) == (name, stored, state, reason, 1), session
+
+    # PostgreSQL stores a blank key as project_key_missing; the SQLite table
+    # CHECK refuses it before any trigger runs.
+    for blank in ("", "   "):
+        with pytest.raises(sqlite3.IntegrityError):
+            _bind_row(conn, "s-blank", "same", blank)
+
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute("DROP TRIGGER trg_session_projects_requires_session_insert")
+    assert _bind_row(conn, "s-gone", "away", "pk-away") == (
+        "away", None, "unresolved", "session_missing", 1
+    )
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_binding_generation_follows_binding_changes_only(tmp_path: Path) -> None:
+    _, conn = _binding_db(tmp_path, "s-life", "s-key", "s-rename", "s-names", "s-reason")
+    assert _bind_row(conn, "s-life", "away", "pk-away") == ("away", "pk-away", "resolved", None, 1)
+
+    touched = _write_row(conn, "s-life", updated_at="2030-01-01", binding_generation=900)
+    assert touched == ("away", "pk-away", "resolved", None, 1)
+
+    changed = _write_row(conn, "s-life", project_name="home", project_key="pk-home")
+    assert changed == ("home", "pk-home", "resolved", None, 2)
+
+    # A changed name with the old key still in the row is a name write.
+    by_name = _write_row(conn, "s-life", project_name="away")
+    assert by_name == ("away", None, "unresolved", "project_identity_zero_matches", 3)
+
+    cleared = _write_row(conn, "s-life", project_name=None, project_key="pk-away")
+    assert cleared == (None, None, "unresolved", "project_name_absent", 4)
+    assert _write_row(conn, "s-life", project_name=None) == cleared
+
+    rebound = _write_row(conn, "s-life", project_name="away", project_key="pk-away")
+    assert rebound == ("away", "pk-away", "resolved", None, 5)
+
+    # Only the key changes: two projects share the name.
+    _bind_row(conn, "s-key", "same", "pk-same-home")
+    for key, generation in (("pk-same-away", 2), ("pk-same-away", 2), ("pk-same-home", 3)):
+        assert _write_row(conn, "s-key", project_key=key) == ("same", key, "resolved", None, generation)
+
+    # A new name with the key taken off in one write is a name write.
+    _bind_row(conn, "s-rename", "away", "pk-away")
+    renamed = _write_row(conn, "s-rename", project_name="home", project_key=None)
+    assert renamed == ("home", "pk-home", "resolved", None, 2)
+
+    # Only the name changes: both names are unresolved for the same reason.
+    _bind_row(conn, "s-names", "ghost-a")
+    for _ in range(2):
+        other = _write_row(conn, "s-names", project_name="ghost-b")
+        assert other == ("ghost-b", None, "unresolved", "project_identity_zero_matches", 2)
+
+    # Only the reason changes: the same name, now with an unknown key.
+    assert _bind_row(conn, "s-reason", "ghost") == (
+        "ghost", None, "unresolved", "project_identity_zero_matches", 1
+    )
+    for _ in range(2):
+        keyed = _write_row(conn, "s-reason", project_key="pk-nowhere")
+        assert keyed == ("ghost", None, "unresolved", "project_key_mismatch", 2)
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"updated_at": "2030-01-01"}, "project_key_mismatch"),
+        ({"project_key": None}, "project_key_missing"),
+    ],
+)
+def test_sqlite_binding_update_that_loses_the_target_does_not_repoint(
+    tmp_path: Path, changes: dict, reason: str
+) -> None:
+    """The classifier alone, without the delete cleanup."""
+    _, conn = _binding_db(tmp_path, "s-target", "s-sibling")
+    _bind_row(conn, "s-target", "same", "pk-same-away")
+    _bind_row(conn, "s-sibling", "same", "pk-same-home")
+    sibling = _binding_row(conn, "s-sibling")
+    conn.execute("DROP TRIGGER trg_scribe_projects_cleanup_delete")
+    conn.execute("DELETE FROM scribe_projects WHERE project_key = 'pk-same-away'")
+
+    assert _write_row(conn, "s-target", **changes) == ("same", None, "unresolved", reason, 2)
+    assert _binding_row(conn, "s-sibling") == sibling
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.parametrize("recursive", ["OFF", "ON"])
+def test_sqlite_binding_delete_cleanup_never_repoints(tmp_path: Path, recursive: str) -> None:
+    path, conn = _binding_db(tmp_path, "s-target", "s-sibling", "s-alone")
+    _bind_row(conn, "s-target", "same", "pk-same-away")
+    _bind_row(conn, "s-sibling", "same", "pk-same-home")
+    _bind_row(conn, "s-alone", "away", "pk-away")
+    sibling = _binding_row(conn, "s-sibling")
+    conn.execute(f"PRAGMA recursive_triggers={recursive}")
+
+    conn.execute("DELETE FROM scribe_projects WHERE project_key = 'pk-same-away'")
+    assert _outcome_of(conn, "s-target") == (
+        "same", None, "unresolved", "project_key_missing", 2
+    )
+    assert _binding_row(conn, "s-sibling") == sibling
+
+    conn.execute("DELETE FROM scribe_projects WHERE project_key = 'pk-away'")
+    assert _outcome_of(conn, "s-alone") == (
+        None, None, "unresolved", "project_name_absent", 2
+    )
+
+    # A removed key survives a read and two restarts.
+    removed = [_binding_row(conn, session) for session in ("s-target", "s-alone")]
+    conn.close()
+    for _ in range(2):
+        _binding_setup(path)
+    conn = _binding_connect(path)
+    assert [_binding_row(conn, session) for session in ("s-target", "s-alone")] == removed
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_binding_reopen_keeps_a_cross_root_binding(tmp_path: Path) -> None:
+    """A same-named project in the session root must not take the binding over."""
+    path, conn = _binding_db(tmp_path, "s-cross")
+    assert _bind_row(conn, "s-cross", "same", "pk-same-away") == (
+        "same", "pk-same-away", "resolved", None, 1
+    )
+    before = _binding_row(conn, "s-cross")
+    conn.close()
+    _binding_setup(path)
+    assert _binding_row(_binding_connect(path), "s-cross") == before
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_binding_startup_sweep_repairs_without_reattaching(tmp_path: Path) -> None:
+    rows = {
+        # session: stored (name, key, generation, state, reason) -> expected after start
+        "s-never": (("same", None, 1, "unresolved", None),
+                    ("same", "pk-same-home", "resolved", None, 1)),
+        "s-never-unnamed": ((None, None, 1, "unresolved", None),
+                            (None, None, "unresolved", "project_name_absent", 1)),
+        "s-reasoned": (("same", None, 4, "unresolved", "project_key_missing"),
+                       ("same", None, "unresolved", "project_key_missing", 4)),
+        "s-resolved-keyless": (("same", None, 4, "resolved", None),
+                               ("same", None, "unresolved", "project_key_missing", 5)),
+        "s-bad-state": (("same", None, 4, "bogus", "project_key_mismatch"),
+                        ("same", None, "unresolved", "project_key_mismatch", 5)),
+        "s-bad-generation": (("same", None, 0, "unresolved", "project_key_missing"),
+                             ("same", None, "unresolved", "project_key_missing", 1)),
+        "s-forged": (("same", "pk-nowhere", 3, "resolved", None),
+                     ("same", None, "unresolved", "project_key_mismatch", 4)),
+        "s-wrong-name": (("same", "pk-away", 3, "resolved", None),
+                         ("same", None, "unresolved", "project_key_mismatch", 4)),
+        "s-blank": (("same", "  ", 3, "resolved", None),
+                    ("same", None, "unresolved", "project_key_missing", 4)),
+        "s-nameless-key": ((None, "pk-away", 3, "resolved", None),
+                           (None, None, "unresolved", "project_name_absent", 4)),
+        "s-valid-cross": (("same", "pk-same-away", 6, "resolved", None),
+                          ("same", "pk-same-away", "resolved", None, 6)),
+    }
+    path, conn = _binding_db(tmp_path, *rows)
+    conn.execute("PRAGMA ignore_check_constraints=ON")
+    triggers = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_session_projects_classify%'"
+    ).fetchall()
+    for name, _ in triggers:
+        conn.execute(f"DROP TRIGGER {name}")
+    for session, (stored, _) in rows.items():
+        conn.execute(
+            "INSERT INTO session_projects (session_id, project_name, project_key, "
+            "binding_generation, binding_state, binding_state_reason, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, '2020-01-01')",
+            (session, *stored),
+        )
+    for _, sql in triggers:
+        conn.execute(sql)
+    valid = _binding_row(conn, "s-valid-cross")
+    reasoned = _binding_row(conn, "s-reasoned")
+    conn.close()
+
+    _binding_setup(path)
+    conn = _binding_connect(path)
+    for session, (_, expected) in rows.items():
+        assert _outcome_of(conn, session) == expected, session
+    assert _binding_row(conn, "s-valid-cross") == valid
+    assert _binding_row(conn, "s-reasoned") == reasoned
+    first = [_binding_row(conn, session) for session in rows]
+    conn.close()
+
+    _binding_setup(path)
+    assert [_binding_row(_binding_connect(path), session) for session in rows] == first
+
+
+def _triggers_533ffa82() -> dict:
+    """The classify and cleanup triggers exactly as commit 533ffa82 created them."""
+
+    def classification(supplied: str) -> tuple[str, str, str]:
+        session_exists = (
+            "EXISTS (SELECT 1 FROM scribe_sessions AS ss "
+            "WHERE ss.session_id = NEW.session_id)"
+        )
+        rows = (
+            "FROM scribe_projects AS p JOIN scribe_sessions AS ss ON ss.session_id = "
+            "NEW.session_id WHERE p.repo_root = ss.repo_root AND p.name = NEW.project_name"
+        )
+        usable = " AND NULLIF(trim(p.project_key), '') IS NOT NULL"
+        matches = f"(SELECT COUNT(*) {rows})"
+        usable_count = f"(SELECT COUNT(*) {rows}{usable})"
+        canonical = f"(SELECT p.project_key {rows}{usable} LIMIT 1)"
+        resolvable = (
+            f"NEW.project_name IS NOT NULL AND {session_exists} "
+            f"AND {matches} = 1 AND {usable_count} = 1 "
+            f"AND (({supplied}) IS NULL OR ({supplied}) = {canonical})"
+        )
+        reason = (
+            "CASE WHEN NEW.project_name IS NULL THEN 'project_name_absent' "
+            f"WHEN NOT {session_exists} THEN 'session_missing' "
+            f"WHEN {matches} = 0 THEN 'project_identity_zero_matches' "
+            f"WHEN {matches} > 1 THEN 'project_identity_ambiguous' "
+            f"WHEN {usable_count} <> 1 THEN 'project_key_missing' "
+            f"WHEN ({supplied}) IS NOT NULL AND ({supplied}) <> {canonical} "
+            "THEN 'project_key_mismatch' ELSE NULL END"
+        )
+        return (
+            f"CASE WHEN {resolvable} THEN {canonical} ELSE NULL END",
+            f"CASE WHEN {resolvable} THEN 'resolved' ELSE 'unresolved' END",
+            reason,
+        )
+
+    insert_key, insert_state, insert_reason = classification(
+        "NULLIF(trim(NEW.project_key), '')"
+    )
+    update_key, update_state, update_reason = classification(
+        "CASE WHEN NEW.project_name IS NOT OLD.project_name "
+        "AND NEW.project_key IS OLD.project_key "
+        "THEN NULL ELSE NULLIF(trim(NEW.project_key), '') END"
+    )
+    generation = (
+        "CASE WHEN OLD.binding_state IS NOT NULL AND NOT ("
+        "OLD.project_key IS NULL AND OLD.binding_generation = 1 "
+        "AND OLD.binding_state = 'unresolved' AND OLD.binding_state_reason IS NULL"
+        ") AND (NEW.session_id IS NOT OLD.session_id OR "
+        "NEW.project_name IS NOT OLD.project_name OR "
+        f"({update_key}) IS NOT OLD.project_key OR "
+        f"({update_state}) IS NOT OLD.binding_state OR "
+        f"({update_reason}) IS NOT OLD.binding_state_reason"
+        ") THEN CASE WHEN OLD.binding_generation IS NULL OR OLD.binding_generation < 1 "
+        "THEN 2 ELSE OLD.binding_generation + 1 END "
+        "ELSE CASE WHEN OLD.binding_generation IS NULL OR OLD.binding_generation < 1 "
+        "THEN 1 ELSE OLD.binding_generation END END"
+    )
+    return {
+        "trg_session_projects_classify_insert": f"""
+    CREATE TRIGGER trg_session_projects_classify_insert
+    AFTER INSERT ON session_projects
+    FOR EACH ROW
+    BEGIN
+        INSERT OR REPLACE INTO scribe_binding_classification_guard (session_id)
+        VALUES (NEW.session_id);
+        UPDATE session_projects
+        SET project_key = {insert_key},
+            binding_generation = 1,
+            binding_state = {insert_state},
+            binding_state_reason = {insert_reason}
+        WHERE session_id = NEW.session_id;
+        DELETE FROM scribe_binding_classification_guard
+        WHERE session_id = NEW.session_id;
+    END;
+    """,
+        "trg_session_projects_classify_update": f"""
+    CREATE TRIGGER trg_session_projects_classify_update
+    AFTER UPDATE ON session_projects
+    FOR EACH ROW
+    WHEN NOT EXISTS (
+        SELECT 1 FROM scribe_binding_classification_guard AS guard
+        WHERE guard.session_id = NEW.session_id
+    )
+    BEGIN
+        INSERT OR REPLACE INTO scribe_binding_classification_guard (session_id)
+        VALUES (NEW.session_id);
+        UPDATE session_projects
+        SET project_key = {update_key},
+            binding_generation = {generation},
+            binding_state = {update_state},
+            binding_state_reason = {update_reason}
+        WHERE session_id = NEW.session_id;
+        DELETE FROM scribe_binding_classification_guard
+        WHERE session_id = NEW.session_id;
+    END;
+    """,
+        "trg_scribe_projects_cleanup_delete": """
+    CREATE TRIGGER trg_scribe_projects_cleanup_delete
+    AFTER DELETE ON scribe_projects FOR EACH ROW
+    BEGIN
+        UPDATE session_projects
+        SET project_name = CASE WHEN EXISTS (SELECT 1 FROM scribe_projects WHERE name=OLD.name)
+                THEN project_name ELSE NULL END,
+            project_key=NULL, binding_state='unresolved',
+            binding_state_reason=CASE WHEN EXISTS (SELECT 1 FROM scribe_projects WHERE name=OLD.name)
+                THEN 'project_identity_zero_matches' ELSE 'project_name_absent' END
+        WHERE project_name=OLD.name AND (project_key=OLD.project_key OR (
+            project_key IS NULL AND binding_state='unresolved'
+            AND NOT EXISTS (SELECT 1 FROM scribe_projects WHERE name=OLD.name)));
+        UPDATE agent_projects
+        SET project_name=NULL, version=version+1, updated_at=CURRENT_TIMESTAMP
+        WHERE project_name=OLD.name AND (
+            NOT EXISTS (SELECT 1 FROM scribe_projects WHERE name=OLD.name)
+            OR EXISTS (SELECT 1 FROM scribe_sessions AS ss
+                WHERE ss.session_id=agent_projects.session_id AND ss.repo_root=OLD.repo_root));
+        DELETE FROM agent_recent_projects WHERE project_name=OLD.name
+            AND NOT EXISTS (SELECT 1 FROM scribe_projects WHERE name=OLD.name);
+    END;
+    """,
+    }
+
+
+def _install_533ffa82_triggers(conn: sqlite3.Connection) -> None:
+    for name, statement in _triggers_533ffa82().items():
+        conn.execute(f"DROP TRIGGER {name}")
+        conn.execute(statement)
+
+
+def _trigger_sql(conn: sqlite3.Connection) -> dict:
+    return dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall())
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_binding_first_start_after_upgrade_follows_the_new_rule(tmp_path: Path) -> None:
+    path, conn = _binding_db(tmp_path, "s-cross", "s-forged")
+    conn.execute("ALTER TABLE session_projects ADD COLUMN extension_note TEXT")
+    _bind_row(conn, "s-cross", "same", "pk-same-away")
+    _bind_row(conn, "s-forged", "same", "pk-same-home")
+    conn.execute("UPDATE session_projects SET extension_note = 'kept' WHERE session_id = 's-cross'")
+    current = _trigger_sql(conn)
+    _install_533ffa82_triggers(conn)
+    # A keyed row the old rule would attach to the session root by name.
+    conn.execute("DROP TRIGGER trg_session_projects_classify_update")
+    conn.execute("UPDATE session_projects SET project_key = 'pk-nowhere' WHERE session_id = 's-forged'")
+    conn.execute(_triggers_533ffa82()["trg_session_projects_classify_update"])
+    cross = _binding_row(conn, "s-cross")
+    conn.close()
+
+    _binding_setup(path)
+    conn = _binding_connect(path)
+    assert _binding_row(conn, "s-cross") == cross
+    assert _outcome_of(conn, "s-forged") == (
+        "same", None, "unresolved", "project_key_mismatch", 2
+    )
+    assert _trigger_sql(conn) == current
+    # Current triggers need no table rebuild, so an added column survives.
+    assert conn.execute(
+        "SELECT extension_note FROM session_projects WHERE session_id = 's-cross'"
+    ).fetchone()[0] == "kept"
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_binding_key_backfill_with_older_cleanup_trigger_starts(tmp_path: Path) -> None:
+    """A project row without a key re-runs the identity upgrade on such a database."""
+    path, conn = _binding_db(tmp_path, "s-cross")
+    _bind_row(conn, "s-cross", "same", "pk-same-away")
+    current = _trigger_sql(conn)
+    _install_533ffa82_triggers(conn)
+    conn.execute(
+        "INSERT INTO scribe_projects (name, repo_root, progress_log_path) "
+        "VALUES ('late', '/fixture/late', '/fixture/late.md')"
+    )
+    cross = _binding_row(conn, "s-cross")
+    conn.close()
+
+    _binding_setup(path)
+    conn = _binding_connect(path)
+    assert _binding_row(conn, "s-cross") == cross
+    assert _trigger_sql(conn) == current
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_identity_upgrade_accepts_a_cross_root_keyed_binding(
+    tmp_path: Path, test_agent: str
+) -> None:
+    path = tmp_path / "cross.db"
+    roots = _sqlite_identity_legacy(path, test_agent)
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "UPDATE scribe_sessions SET repo_root = ? WHERE session_id = 's-1'", (roots["repo-b"],)
+        )
+        before = conn.execute("SELECT * FROM session_projects WHERE session_id = 's-1'").fetchone()
+    for _ in range(2):
+        _binding_setup(path)
+        with sqlite3.connect(path) as conn:
+            assert sqlite_schema._identity_upgrade_tables(conn) == []
+            assert conn.execute(
+                "SELECT * FROM session_projects WHERE session_id = 's-1'"
+            ).fetchone() == before
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_identity_upgrade_refuses_a_key_that_names_no_project(
+    tmp_path: Path, test_agent: str
+) -> None:
+    path = tmp_path / "unknown-key.db"
+    _sqlite_identity_legacy(path, test_agent)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE session_projects SET project_key = 'pk-nowhere' WHERE session_id = 's-1'")
+    before = _sqlite_identity_snapshot(path)
+    with pytest.raises(RuntimeError, match="Inconsistent canonical session project key"):
+        _binding_setup(path)
+    assert _sqlite_identity_snapshot(path) == before
