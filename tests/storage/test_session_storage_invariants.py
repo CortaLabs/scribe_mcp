@@ -374,6 +374,33 @@ async def test_postgres_binding_expectation_is_checked_before_writes_and_noops(b
 @pytest.mark.integration
 @pytest.mark.postgres
 @pytest.mark.asyncio
+async def test_postgres_binding_rebind_leaves_other_sessions_rows_alone(bound: _Bound) -> None:
+    store, sid = bound.storage, bound.sid
+    sibling = await bound.add_session(_sid("postgres_sibling"))
+    await store.set_session_project(sibling, bound.alpha.project_key)
+    await store.set_session_project(sid, bound.alpha.project_key)
+    sibling_row = await bound.row(sibling)
+
+    await store.set_session_project(sid, bound.beta.project_key)
+
+    assert await bound.row(sibling) == sibling_row
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.asyncio
+async def test_postgres_binding_clear_without_expectation_clears_a_live_binding(bound: _Bound) -> None:
+    store, sid = bound.storage, bound.sid
+    await store.set_session_project(sid, bound.alpha.project_key)
+
+    assert await store.clear_session_project(sid) is None
+
+    _assert_tombstone(await bound.row(), 2)
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.asyncio
 async def test_postgres_binding_clear_keeps_tombstone_and_touches_nothing_else(bound: _Bound) -> None:
     store, sid = bound.storage, bound.sid
     sibling = await bound.add_session(_sid("postgres_sibling"))
@@ -523,11 +550,17 @@ async def test_postgres_binding_refused_readback_rolls_back(bound: _Bound, fault
 @pytest.mark.integration
 @pytest.mark.postgres
 @pytest.mark.asyncio
-async def test_postgres_binding_clear_refuses_a_row_that_is_not_the_tombstone(bound: _Bound) -> None:
+@pytest.mark.parametrize("fault", [
+    "NEW.binding_state_reason := 'something_else';",
+    "NEW.project_name := 'alpha';",
+], ids=["another_reason", "name_put_back"])
+async def test_postgres_binding_clear_refuses_a_row_that_is_not_the_tombstone(
+    bound: _Bound, fault
+) -> None:
     store, sid = bound.storage, bound.sid
     record = await store.set_session_project(sid, bound.alpha.project_key)
 
-    async with bound.trigger("zzz_fault", "NEW.binding_state_reason := 'something_else';"):
+    async with bound.trigger("zzz_fault", fault):
         await bound.assert_refused(store.clear_session_project(sid))
 
     assert await store.get_session_project(sid) == record
@@ -583,7 +616,7 @@ async def test_postgres_binding_same_expectation_at_once_succeeds_once(bound: _B
             # The writer holds the session row and its target project row.
             for query, param in (
                 ("SELECT 1 FROM scribe_sessions WHERE session_id = $1 FOR SHARE NOWAIT;", sid),
-                ("SELECT 1 FROM scribe_projects WHERE project_key = ANY($1) FOR UPDATE NOWAIT;",
+                ("SELECT 1 FROM scribe_projects WHERE project_key = ANY($1) FOR NO KEY UPDATE NOWAIT;",
                  [bound.alpha.project_key, bound.beta.project_key]),
             ):
                 with pytest.raises(asyncpg.LockNotAvailableError):
