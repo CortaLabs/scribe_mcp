@@ -133,7 +133,7 @@ If the result is a Scribe schema rather than `public`, move the extension only i
 SELECT has_schema_privilege('<scribe role>', 'public', 'USAGE');
 ```
 
-Without it, leave the extension where it is: after a move, the schema that works now fails to start too. Where `public` cannot be used, a second Scribe schema cannot use the extension of the first one; Scribe adds no grants.
+If one of them does not, leave the extension where it is: after a move, that role cannot use it, and a schema that the role starts today fails to start. Where `public` cannot be used, a second Scribe schema cannot use the extension of the first one; Scribe adds no grants.
 
 To move it, first make a backup of the database, and stop every Scribe server that uses it: none may run meanwhile. Then run, as a superuser:
 
