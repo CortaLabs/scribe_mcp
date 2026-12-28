@@ -1,9 +1,19 @@
 # Compatibility Matrix
 
-Updated: **2026-11-02**
-Release framing: **2.15.40 file-lock ownership maintenance candidate, retaining the MCP SDK v2 baseline**
+Updated: **2026-12-28**
+Release framing: **2.15.45 SQLite first-start maintenance candidate, retaining the MCP SDK v2 baseline**
 
-`2.15.40` relinquishes intermediate descriptor ownership before close, including close-then-raise/reuse failures. Coordinated POSIX portalocker/fcntl subprocess guards verify held timeout/exclusion, acquisition after release and bypass sensitivity; all added guards are selected by storage collection. Targeted checks pass. Deadline, cadence, WAL/durability and SDK contracts remain; native Windows, independent delta review, package and live/publication acceptance remain unverified.
+`2.15.45` lets several processes start at once on a new SQLite file. Public actions, arguments, result codes, tables, settings and SDK support are retained, and PostgreSQL is not affected. Checked on Linux only. Package verification, live adoption and publication remain pending.
+
+`2.15.44` stops the log entry of a tool call on PostgreSQL from repeating the schema setup. Public actions, arguments, result codes, tables and SDK support are retained, and SQLite is not affected. Checked on PostgreSQL 18.6 only. Package verification, live adoption and publication remain pending.
+
+`2.15.43` installs `pg_trgm` on PostgreSQL where every Scribe schema can use it, if the role may use `public`, so a second Scribe schema in one database starts. Public actions, arguments, result codes, tables and SDK support are retained, and SQLite is not affected. An existing extension is never moved. Checked on PostgreSQL 18.6 only. Package verification, live adoption and publication remain pending.
+
+`2.15.42` makes a `manage_docs` apply write exactly the previewed bytes and only the previewed file. Public actions, arguments, result codes, database schema and SDK support are retained. New receipts carry version 2, so an older server refuses them, and version 1 receipts for a document write are refused with a request for a new preview. Checked on SQLite; on PostgreSQL, previews still issue no apply receipts. Package verification, live adoption and publication remain pending.
+
+`2.15.41` restores recognition of the shipped research template's unfilled defaults through existing SCF warnings and readiness blockers. Populated content and code examples remain valid; native scope parsing, public APIs, schemas and SDK support are retained. Targeted source checks pass; independent review, package verification, live adoption and publication remain pending. This does not claim detection of arbitrary English placeholders.
+
+`2.15.40` relinquishes intermediate descriptor ownership before close, including close-then-raise/reuse failures. Coordinated POSIX portalocker/fcntl subprocess guards verify held timeout/exclusion, acquisition after release and bypass sensitivity; all added guards are selected by storage collection. Targeted checks pass. Deadline, cadence, WAL/durability and SDK contracts remain; native Windows remains unverified. As of 2026-11-02, independent behavioral and quality reviews, the wheel and source builds with metadata checks, and a clean-room install have passed. Publication and supervised live acceptance are tracked separately and are not claimed here.
 
 `2.15.39` restores Windows fallback capability detection, a shared monotonic lock timeout and descriptor cleanup, including failed replacement-open reuse. Mechanism order, sibling exclusion, polling cadence, sandbox and three-fsync WAL durability remain unchanged. Sixty scoped source checks pass; Windows paths are simulated, not native certification. Faster polling was rejected after CPU/retry and retained-history median regressions; no final performance/SLO guarantee is claimed. Independent review, package, live and publication gates remain pending.
 
@@ -50,7 +60,7 @@ The carried maintenance line rejects hollow `append_entry` payloads before any w
 
 It adds one new governed repair-planning capability and continues to carry the prior in-line capabilities: fast same-binding `set_project` reuse, queryable tool runtime telemetry, append/read timing surfaces, physical/logical reconciliation diagnostics, managed-doc case-report path repairs, unified create contract with anchored sections payload, structured error remediation envelopes, session write-authority contract, logging-never-blocked healing, agent-ready quality-check output, bulk quality checks, and Scribe write-barrier safety:
 
-- **Core package version:** `scribe-mcp==2.15.40` (file-lock ownership maintenance candidate)
+- **Core package version:** `scribe-mcp==2.15.45` (SQLite first-start maintenance candidate)
 - **Python / SDK support:** Python `>=3.11`; `mcp>=2.0.0,<3.0`
 - **Historical SDK migration candidate closure:** `mcp==2.0.0`, `mcp-types==2.0.0`, `httpx2==2.5.0`
 - **Wire policy:** modern `2026-07-28` by default; named legacy `mcp==1.26.0` / `2025-11-25` only
@@ -66,7 +76,12 @@ It adds one new governed repair-planning capability and continues to carry the p
 
 | Core (`scribe-mcp`) | Status | Intended use |
 | --- | --- | --- |
-| `2.15.40` | Source candidate | Relinquishes descriptor ownership before close; coordinated POSIX process exclusion and storage guards pass; delta review/package/live/publication pending. |
+| `2.15.45` | Source candidate | Lets several processes start at once on a new SQLite file, project registry included; reviews passed; package/live/publication pending. |
+| `2.15.44` | Source candidate | Runs the PostgreSQL schema setup once per storage instance instead of with every tool-call log entry; reviews passed; package/live/publication pending. |
+| `2.15.43` | Source candidate | Installs `pg_trgm` where the starting role and other Scribe schemas can use it; reviews passed; package/live/publication pending. |
+| `2.15.42` | Source candidate | Applies a `manage_docs` preview with the previewed bytes and only to the previewed file; reviews passed; package/live/publication pending. |
+| `2.15.41` | Source candidate | Recognizes known research-template defaults through existing SCF blockers; targeted checks pass; review/package/live/publication pending. |
+| `2.15.40` | Source candidate | Relinquishes descriptor ownership before close; coordinated POSIX process exclusion and storage guards pass; reviews, builds and clean-room install passed 2026-11-02; live/publication tracked separately. |
 | `2.15.39` | Source candidate | File-lock capability/deadline/cleanup and descriptor-reuse repair; polling unchanged, native Windows and review/package/live/publication unverified. |
 | `2.15.38` | Source candidate | Removes redundant quality parsing; component parity and CPU checks pass; review/package/live/publication pending. |
 | `2.15.37` | Source candidate | Bounded cooperative WAL interleaving proof; independent review, package/live and publication checks pending. |

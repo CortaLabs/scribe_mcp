@@ -16,6 +16,7 @@ from scribe_mcp.storage.models import (
     compute_repo_id,
     normalize_repo_root,
 )
+from scribe_mcp.storage.sqlite.migrations import tolerate_existing_column
 from scribe_mcp.storage.affected_row_referential_inventory import (
     AffectedRowReferentialInventoryReport,
     build_affected_row_referential_inventory_report,
@@ -112,13 +113,17 @@ async def _ensure_project_identity_schema(
         )
 
     if not await _column_exists("repo_id"):
-        await execute_fn("ALTER TABLE scribe_projects ADD COLUMN repo_id TEXT;", ())
+        with tolerate_existing_column("repo_id"):
+            await execute_fn("ALTER TABLE scribe_projects ADD COLUMN repo_id TEXT;", ())
     if not await _column_exists("project_key"):
-        await execute_fn("ALTER TABLE scribe_projects ADD COLUMN project_key TEXT;", ())
+        with tolerate_existing_column("project_key"):
+            await execute_fn("ALTER TABLE scribe_projects ADD COLUMN project_key TEXT;", ())
     if not await _column_exists("bridge_id"):
-        await execute_fn("ALTER TABLE scribe_projects ADD COLUMN bridge_id TEXT;", ())
+        with tolerate_existing_column("bridge_id"):
+            await execute_fn("ALTER TABLE scribe_projects ADD COLUMN bridge_id TEXT;", ())
     if not await _column_exists("bridge_managed"):
-        await execute_fn("ALTER TABLE scribe_projects ADD COLUMN bridge_managed INTEGER NOT NULL DEFAULT 0;", ())
+        with tolerate_existing_column("bridge_managed"):
+            await execute_fn("ALTER TABLE scribe_projects ADD COLUMN bridge_managed INTEGER NOT NULL DEFAULT 0;", ())
 
     dependent_fk_row = await fetchone_fn(
         """

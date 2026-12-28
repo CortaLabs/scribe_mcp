@@ -14,7 +14,16 @@ from scribe_mcp.config.paths import db_init_sql, postgres_migrations_dir
 
 SCHEMA_PATH = db_init_sql()
 MIGRATIONS_PATH = postgres_migrations_dir()
-PG_TRGM_EXTENSION_SQL = "CREATE EXTENSION IF NOT EXISTS pg_trgm;"
+PG_TRGM_EXTENSION_SQL = "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;"
+# public when the role may use it, else the Scribe schema being started. The role
+# is $2, or the connected one when $2 is NULL.
+_PG_TRGM_TARGET_SQL = (
+    "SELECT nspname FROM pg_namespace WHERE nspname IN ('public', $1) "
+    "AND has_schema_privilege(COALESCE($2::name, current_user), oid, 'USAGE') "
+    "ORDER BY nspname <> 'public' LIMIT 1;"
+)
+# An extension is one per database, so its lock cannot be keyed on a schema.
+_PG_TRGM_LOCK_KEY = "scribe_mcp:extension:pg_trgm"
 
 LOGGER = logging.getLogger(__name__)
 
@@ -111,6 +120,34 @@ def _is_additive_index_before_migration(statement: str, exc: asyncpg.PostgresErr
     return "correlation_id" in str(exc)
 
 
+async def ensure_pg_trgm(
+    conn: asyncpg.Connection, schema_name: str, role: str | None = None
+) -> None:
+    """Install pg_trgm where the role that will use it can; never move it.
+
+    ``role`` defaults to the connected role. The extension goes into ``public``
+    when that schema exists and the role has USAGE on it, so every Scribe schema
+    can resolve ``gin_trgm_ops``. Otherwise it goes into ``schema_name``, which
+    must exist. With neither usable nothing is installed here and the schema DDL
+    that follows reports the error. ``IF NOT EXISTS`` alone does not survive two
+    concurrent installs.
+
+    Limit: where ``public`` is not usable, a second Scribe schema cannot use the
+    pg_trgm installed in the first one, and its start fails. No grants are added.
+    """
+    await conn.execute("SELECT pg_advisory_lock(hashtext($1));", _PG_TRGM_LOCK_KEY)
+    try:
+        target = await conn.fetchval(_PG_TRGM_TARGET_SQL, schema_name, role)
+        if target == "public":
+            await conn.execute(PG_TRGM_EXTENSION_SQL)
+        elif target is not None:
+            await conn.execute(
+                f"CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA {_quote_ident(target)};"
+            )
+    finally:
+        await conn.execute("SELECT pg_advisory_unlock(hashtext($1));", _PG_TRGM_LOCK_KEY)
+
+
 async def _ensure_migration_table(conn: asyncpg.Connection) -> None:
     await conn.execute(
         """
@@ -195,7 +232,7 @@ async def _ensure_schema_locked(
     quoted_schema = _quote_ident(schema_name)
 
     await conn.execute(f"CREATE SCHEMA IF NOT EXISTS {quoted_schema};")
-    await conn.execute(PG_TRGM_EXTENSION_SQL)
+    await ensure_pg_trgm(conn, schema_name)
     await conn.execute(f"SET search_path TO {quoted_schema}, public;")
 
     if schema_path.exists():

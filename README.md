@@ -45,9 +45,29 @@ Scribe turns that into a tighter loop:
 
 ## Maintenance candidate
 
-Maintenance candidate: `scribe-mcp 2.15.40` · Updated: `2026-11-02`
+Maintenance candidate: `scribe-mcp 2.15.45` · Updated: `2026-12-28`
 
-The intermediate lock fallback now relinquishes descriptor ownership before closing, so a close that releases and then raises cannot cause cleanup to close a reused descriptor. Coordinated POSIX subprocess guards verify held-lock timeout and exclusion, acquisition after release, and lock-bypass sensitivity for portalocker and fcntl. The WAL tests now participate in storage selection. Targeted guards pass; lock order, deadlines, polling cadence and durability are unchanged. Independent review, package, publication and live acceptance remain pending.
+On SQLite, several Scribe processes can now start at the same time on a database file that does not exist yet. Before, most of them failed with `duplicate column name` or `database is locked`, and some started without their project registry and did not say so. A process now accepts a column that another one has just added and waits a bounded time for the switch to WAL. If the project registry still cannot be opened, the log says why. PostgreSQL is not affected.
+
+### Retained 2.15.44 evidence
+
+On PostgreSQL, logging a tool call no longer runs the whole schema setup again. Before, every tool call took the schema lock and replaced a trigger on the session table for its log entry, so entries queued behind each other and behind open readers of that table. Now a storage instance runs the setup once, and again only if a table is missing. SQLite is not affected.
+
+### Retained 2.15.43 evidence
+
+On PostgreSQL, a second Scribe schema in the same database now starts: the `pg_trgm` extension goes into `public` when the role that will use it may use that schema, and otherwise into the Scribe schema being started. Before, it landed in the first Scribe schema and every other one failed with `operator class "gin_trgm_ops" does not exist`. An existing extension is never moved; [the install guide](docs/INSTALL_AND_BOOTSTRAP.md) says how to check it and when to move it.
+
+### Retained 2.15.42 evidence
+
+Applying a `manage_docs` preview now writes exactly the previewed bytes, also when the apply comes in a later second, and only to the previewed file. Before, a later apply of a document with frontmatter wrote the file and then reported `APPLY_RECEIPT_TARGET_DRIFT`, so a repeated call could duplicate text. If a write may have happened, the result now says so. Receipts issued by older versions for a document write are refused with a request for a new preview. Checked on SQLite; on PostgreSQL, previews still issue no apply receipts.
+
+### Retained 2.15.41 evidence
+
+Research quality checks now recognize the shipped template's unfilled bracket text and instruction lines, so a ready scaffold produces existing SCF blockers. Populated research, real dates, links, unchecked work and code examples remain valid. Targeted source checks pass; independent review, package verification, live adoption and publication remain pending. Detection covers the known template defaults, not arbitrary English drafting text.
+
+### Retained 2.15.40 evidence
+
+The intermediate lock fallback now relinquishes descriptor ownership before closing, so a close that releases and then raises cannot cause cleanup to close a reused descriptor. Coordinated POSIX subprocess guards verify held-lock timeout and exclusion, acquisition after release, and lock-bypass sensitivity for portalocker and fcntl. The WAL tests now participate in storage selection. Targeted guards pass; lock order, deadlines, polling cadence and durability are unchanged. As of 2026-11-02, independent behavioral and quality reviews, the wheel and source builds with metadata checks, and a clean-room install have passed. Publication and supervised live acceptance are tracked separately and are not claimed here.
 
 ### Retained 2.15.39 evidence
 
