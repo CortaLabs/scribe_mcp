@@ -2455,6 +2455,31 @@ def test_sqlite_binding_reopen_keeps_a_cross_root_binding(tmp_path: Path) -> Non
     assert _binding_row(_binding_connect(path), "s-cross") == before
 
 
+def _store_rows(conn: sqlite3.Connection, rows: dict) -> None:
+    """Store (name, key, generation, state, reason) as given, unclassified."""
+    triggers = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+        "AND name LIKE 'trg_session_projects_classify%'"
+    ).fetchall()
+    for name, _ in triggers:
+        conn.execute(f"DROP TRIGGER {name}")
+    conn.execute("PRAGMA ignore_check_constraints=ON")
+    for session, values in rows.items():
+        conn.execute(
+            "INSERT INTO session_projects (session_id, project_name, project_key, "
+            "binding_generation, binding_state, binding_state_reason, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, '2020-01-01')",
+            (session, *values),
+        )
+    conn.execute("PRAGMA ignore_check_constraints=OFF")
+    for _, sql in triggers:
+        conn.execute(sql)
+
+
+def _guard_rows(conn: sqlite3.Connection) -> list:
+    return conn.execute("SELECT session_id FROM scribe_binding_classification_guard").fetchall()
+
+
 @pytest.mark.core
 @pytest.mark.regression
 @pytest.mark.storage
@@ -2477,6 +2502,8 @@ def test_sqlite_binding_startup_sweep_repairs_without_reattaching(tmp_path: Path
                      ("same", None, "unresolved", "project_key_mismatch", 4)),
         "s-wrong-name": (("same", "pk-away", 3, "resolved", None),
                          ("same", None, "unresolved", "project_key_mismatch", 4)),
+        "s-forged-bad-generation": (("same", "pk-nowhere", 0, "resolved", None),
+                                    ("same", None, "unresolved", "project_key_mismatch", 2)),
         "s-blank": (("same", "  ", 3, "resolved", None),
                     ("same", None, "unresolved", "project_key_missing", 4)),
         "s-nameless-key": ((None, "pk-away", 3, "resolved", None),
@@ -2492,21 +2519,7 @@ def test_sqlite_binding_startup_sweep_repairs_without_reattaching(tmp_path: Path
                            ("same", None, "unresolved", "project_key_missing", 4)),
     }
     path, conn = _binding_db(tmp_path, *rows)
-    conn.execute("PRAGMA ignore_check_constraints=ON")
-    triggers = conn.execute(
-        "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_session_projects_classify%'"
-    ).fetchall()
-    for name, _ in triggers:
-        conn.execute(f"DROP TRIGGER {name}")
-    for session, (stored, _) in rows.items():
-        conn.execute(
-            "INSERT INTO session_projects (session_id, project_name, project_key, "
-            "binding_generation, binding_state, binding_state_reason, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, '2020-01-01')",
-            (session, *stored),
-        )
-    for _, sql in triggers:
-        conn.execute(sql)
+    _store_rows(conn, {session: stored for session, (stored, _) in rows.items()})
     valid = _binding_row(conn, "s-valid-cross")
     reasoned = _binding_row(conn, "s-reasoned")
     conn.close()
@@ -2778,3 +2791,87 @@ def test_sqlite_binding_startup_repair_retries_a_locked_database(
         asyncio.run(storage.close())
     assert released == [True]
     assert other.execute("SELECT 1 FROM sqlite_master WHERE name = 'retry_probe'").fetchone()
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_binding_startup_sweep_releases_the_guard(tmp_path: Path) -> None:
+    path, conn = _binding_db(tmp_path, "s-repaired")
+    _store_rows(conn, {"s-repaired": ("same", None, 4, "resolved", None)})
+    conn.close()
+    _binding_setup(path)
+    conn = _binding_connect(path)
+    assert _guard_rows(conn) == []
+    assert _write_row(conn, "s-repaired", project_key="pk-same-away") == (
+        "same", "pk-same-away", "resolved", None, 6
+    )
+    assert _write_row(conn, "s-repaired", project_name="ghost") == (
+        "ghost", None, "unresolved", "project_identity_zero_matches", 7
+    )
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_binding_failed_startup_sweep_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Including the older triggers that this start had to replace."""
+    path, conn = _binding_db(tmp_path, "s-keyless", "s-forged")
+    _install_533ffa82_triggers(conn)
+    _store_rows(conn, {
+        "s-keyless": ("same", None, 4, "resolved", None),
+        "s-forged": ("same", "pk-nowhere", 3, "resolved", None),
+    })
+    before = [_binding_row(conn, "s-keyless"), _binding_row(conn, "s-forged")]
+    triggers = _trigger_sql(conn)
+    conn.close()
+    monkeypatch.setattr(
+        sqlite_schema,
+        "_BINDING_REPAIR_STATEMENTS",
+        (*sqlite_schema._BINDING_REPAIR_STATEMENTS, "SELECT * FROM forced_sweep_failure"),
+    )
+    with pytest.raises(sqlite3.OperationalError, match="forced_sweep_failure"):
+        _binding_setup(path)
+    conn = _binding_connect(path)
+    assert [_binding_row(conn, "s-keyless"), _binding_row(conn, "s-forged")] == before
+    assert _trigger_sql(conn) == triggers
+    assert _guard_rows(conn) == []
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_binding_second_start_updates_no_binding_row(tmp_path: Path) -> None:
+    path, conn = _binding_db(tmp_path, "s-keyless", "s-forged", "s-valid", "s-never")
+    _store_rows(conn, {
+        "s-keyless": ("same", None, 4, "resolved", None),
+        "s-forged": ("same", "pk-nowhere", 3, "resolved", None),
+        "s-valid": ("same", "pk-same-away", 6, "resolved", None),
+        "s-never": ("same", None, 1, "unresolved", None),
+    })
+    conn.close()
+    _binding_setup(path)
+    conn = _binding_connect(path)
+    conn.execute("CREATE TABLE binding_updates (session_id TEXT)")
+    conn.execute(
+        "CREATE TRIGGER binding_update_log AFTER UPDATE ON session_projects "
+        "BEGIN INSERT INTO binding_updates VALUES (NEW.session_id); END"
+    )
+    conn.close()
+    _binding_setup(path)
+    assert _binding_connect(path).execute("SELECT session_id FROM binding_updates").fetchall() == []
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_binding_malformed_row_without_a_name_ends_name_absent(tmp_path: Path) -> None:
+    path, conn = _binding_db(tmp_path, "s-nameless")
+    _store_rows(conn, {"s-nameless": (None, None, 4, "bogus", "written")})
+    conn.close()
+    _binding_setup(path)
+    assert _outcome_of(_binding_connect(path), "s-nameless") == (
+        None, None, "unresolved", "project_name_absent", 5
+    )
