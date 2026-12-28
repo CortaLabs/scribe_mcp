@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from scribe_mcp.storage.models import ProjectRecord
+from scribe_mcp.storage.sqlite.migrations import tolerate_existing_column
 from scribe_mcp.utils.time import utcnow
 
 
@@ -36,7 +37,8 @@ def ensure_tool_call_metadata_columns(conn: sqlite3.Connection) -> None:
     }
     for column_name, column_definition in column_definitions.items():
         if column_name not in existing:
-            conn.execute(f"ALTER TABLE tool_calls ADD COLUMN {column_name} {column_definition}")
+            with tolerate_existing_column(column_name):
+                conn.execute(f"ALTER TABLE tool_calls ADD COLUMN {column_name} {column_definition}")
 
 
 async def record_agent_report_card(

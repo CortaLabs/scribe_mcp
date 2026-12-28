@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterator
 
 ExecuteFn = Callable[[str, tuple[Any, ...]], Awaitable[None]]
 FetchOneFn = Callable[[str, tuple[Any, ...]], Awaitable[Any]]
@@ -61,6 +63,21 @@ async def run_migration(
     return True
 
 
+@contextmanager
+def tolerate_existing_column(column: str) -> Iterator[None]:
+    """Accept that another process added ``column`` after it was found missing.
+
+    Every check-then-add step wraps its ADD COLUMN in this, because several
+    processes can start on one file at once. Only SQLite's report that this very
+    column is already there is accepted; every other error is raised.
+    """
+    try:
+        yield
+    except sqlite3.OperationalError as exc:
+        if str(exc) != f"duplicate column name: {column}":
+            raise
+
+
 async def ensure_column(
     connect_fn: ConnectFn,
     table: str,
@@ -89,8 +106,9 @@ def ensure_column_sync(
         cursor = conn.execute(f"PRAGMA table_info({table});")
         existing = {row[1] for row in cursor.fetchall()}
         if column not in existing:
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition};")
-            conn.commit()
+            with tolerate_existing_column(column):
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition};")
+                conn.commit()
     finally:
         conn.close()
 
