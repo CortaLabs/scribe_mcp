@@ -17,7 +17,9 @@ from urllib.parse import urlsplit, urlunsplit
 import asyncpg
 import pytest
 
+import scribe_mcp.storage.postgres as postgres_module
 from scribe_mcp.scripts import bootstrap_postgres as bootstrap_script
+from scribe_mcp.storage.postgres import PostgresStorage
 from scribe_mcp.storage.postgres import schema as schema_mod
 
 
@@ -674,3 +676,232 @@ def test_moving_pg_trgm_to_public_lets_a_second_schema_start(
         assert await _trgm_schema(fresh_database) == "public"
 
     asyncio.run(run())
+
+
+# --- the log entry of a tool call ---------------------------------------------
+#
+# record_tool_call_sync writes on its own connection for every tool call. It must
+# not repeat the schema bootstrap once the storage instance has its schema.
+
+_SESSION_ID = "telemetry-session"
+
+
+@pytest.fixture
+def telemetry_schema():
+    """A schema name of its own in the test database, dropped afterwards."""
+    dsn = os.getenv("SCRIBE_TEST_POSTGRES_URL")
+    if not dsn:
+        pytest.skip("Set SCRIBE_TEST_POSTGRES_URL to run the live telemetry writes")
+    schema_name = f"scribe_telemetry_{uuid.uuid4().hex[:10]}"
+    yield dsn, schema_name
+    asyncio.run(_execute_once(dsn, f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE;'))
+
+
+@pytest.fixture
+def bootstraps(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Schemas the entry path bootstrapped. The real bootstrap still runs."""
+    calls: list[str] = []
+    real = postgres_module.ensure_schema_on_connection
+
+    async def recording(**kwargs: object) -> None:
+        calls.append(str(kwargs["schema_name"]))
+        await real(**kwargs)
+
+    monkeypatch.setattr(postgres_module, "ensure_schema_on_connection", recording)
+    return calls
+
+
+@pytest.fixture
+def entry_warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    messages: list[str] = []
+    monkeypatch.setattr(
+        postgres_module.LOGGER,
+        "warning",
+        lambda message, *args, **_kwargs: messages.append(message % args),
+    )
+    return messages
+
+
+async def _ready_storage(dsn: str, schema_name: str) -> PostgresStorage:
+    storage = PostgresStorage(dsn, schema_name=schema_name)
+    await storage.setup()
+    await storage.upsert_session(
+        session_id=_SESSION_ID, repo_root="/fixture/telemetry", mode="project"
+    )
+    return storage
+
+
+async def _write_entry(storage: PostgresStorage, session_id: str = _SESSION_ID) -> None:
+    await asyncio.to_thread(
+        storage.record_tool_call_sync, session_id=session_id, tool_name="probe"
+    )
+
+
+async def _entry_count(dsn: str, schema_name: str) -> int:
+    conn = await asyncpg.connect(dsn)
+    try:
+        return await conn.fetchval(f'SELECT count(*) FROM "{schema_name}".tool_calls')
+    finally:
+        await conn.close()
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+@pytest.mark.parametrize("held", ["bootstrap_lock", "session_projects_reader"])
+def test_entry_on_a_ready_storage_waits_for_no_schema_lock(
+    telemetry_schema: tuple[str, str], bootstraps: list[str], held: str
+) -> None:
+    dsn, schema_name = telemetry_schema
+
+    async def run() -> None:
+        storage = await _ready_storage(dsn, schema_name)
+        holder = await asyncpg.connect(dsn)
+        try:
+            if held == "bootstrap_lock":
+                await holder.execute(
+                    "SELECT pg_advisory_lock(hashtext($1));",
+                    schema_mod._bootstrap_lock_key(schema_name),
+                )
+            else:
+                await holder.execute("BEGIN")
+                await holder.fetch(f'SELECT * FROM "{schema_name}".session_projects')
+            entry = asyncio.create_task(_write_entry(storage))
+            try:
+                done, _ = await asyncio.wait({entry}, timeout=10)
+                written = await _entry_count(dsn, schema_name) if done else 0
+            finally:
+                # Closing releases the lock or the read, so a blocked entry ends.
+                await holder.close()
+                await entry
+            assert done, "the entry waited for the held lock"
+            assert written == 1
+            assert bootstraps == []
+        finally:
+            await storage.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_entries_at_once_on_a_ready_storage_are_all_written(
+    telemetry_schema: tuple[str, str], bootstraps: list[str]
+) -> None:
+    dsn, schema_name = telemetry_schema
+
+    async def run() -> None:
+        storage = await _ready_storage(dsn, schema_name)
+        try:
+            await asyncio.gather(*(_write_entry(storage) for _ in range(32)))
+            assert await _entry_count(dsn, schema_name) == 32
+            assert bootstraps == []
+        finally:
+            await storage.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_storage_that_was_not_set_up_bootstraps_for_its_first_entry_only(
+    telemetry_schema: tuple[str, str], bootstraps: list[str]
+) -> None:
+    dsn, schema_name = telemetry_schema
+
+    async def run() -> None:
+        other = await _ready_storage(dsn, schema_name)
+        try:
+            storage = PostgresStorage(dsn, schema_name=schema_name)
+            await _write_entry(storage)
+            await _write_entry(storage)
+            assert await _entry_count(dsn, schema_name) == 2
+            assert bootstraps == [schema_name]
+        finally:
+            await other.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_entry_before_the_schema_exists_builds_it_and_is_refused_with_a_warning(
+    telemetry_schema: tuple[str, str], entry_warnings: list[str]
+) -> None:
+    dsn, schema_name = telemetry_schema
+
+    async def run() -> None:
+        # No session row can exist yet, so the insert itself is refused.
+        await _write_entry(PostgresStorage(dsn, schema_name=schema_name))
+        assert await _entry_count(dsn, schema_name) == 0
+
+    asyncio.run(run())
+    assert any("SQL tool logging failed" in message for message in entry_warnings)
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_entry_after_its_table_was_dropped_is_still_written(
+    telemetry_schema: tuple[str, str],
+) -> None:
+    dsn, schema_name = telemetry_schema
+
+    async def run() -> None:
+        storage = await _ready_storage(dsn, schema_name)
+        try:
+            await _execute_once(dsn, f'DROP TABLE "{schema_name}".tool_calls;')
+            await _write_entry(storage)
+            assert await _entry_count(dsn, schema_name) == 1
+        finally:
+            await storage.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_entry_after_the_schema_was_dropped_builds_it_again_without_failing(
+    telemetry_schema: tuple[str, str], entry_warnings: list[str]
+) -> None:
+    dsn, schema_name = telemetry_schema
+
+    async def run() -> None:
+        storage = await _ready_storage(dsn, schema_name)
+        try:
+            await _execute_once(dsn, f'DROP SCHEMA "{schema_name}" CASCADE;')
+            # The session went with the schema, so this entry has no parent row.
+            await _write_entry(storage)
+            assert await _entry_count(dsn, schema_name) == 0
+        finally:
+            await storage.close()
+
+    asyncio.run(run())
+    assert any("SQL tool logging failed" in message for message in entry_warnings)
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_refused_entry_warns_and_does_not_bootstrap(
+    telemetry_schema: tuple[str, str],
+    bootstraps: list[str],
+    entry_warnings: list[str],
+) -> None:
+    dsn, schema_name = telemetry_schema
+
+    async def run() -> None:
+        storage = await _ready_storage(dsn, schema_name)
+        try:
+            await _write_entry(storage, session_id="no-such-session")
+            assert await _entry_count(dsn, schema_name) == 0
+            assert bootstraps == []
+        finally:
+            await storage.close()
+
+    asyncio.run(run())
+    assert any("SQL tool logging failed" in message for message in entry_warnings)

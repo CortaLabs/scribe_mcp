@@ -509,6 +509,8 @@ async def test_upsert_project_allows_same_name_across_repo_roots(
 def test_record_tool_call_sync_bootstraps_schema_before_metadata_insert(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Kept: this storage was never set up, so the entry must still establish the
+    # schema before it names the metadata columns. A ready storage does not.
     storage = PostgresStorage("postgresql://example.invalid/scribe", schema_name="scribe")
     calls: list[tuple[str, object]] = []
 
@@ -555,6 +557,128 @@ def test_record_tool_call_sync_bootstraps_schema_before_metadata_insert(
     assert connect_kwargs["server_settings"] == {"search_path": "scribe,public"}
     assert ensure_index < insert_index
     assert calls[-1] == ("close", None)
+
+
+class _EntryConn:
+    def __init__(self, inserts: list[str], missing: int) -> None:
+        self.inserts = inserts
+        self.missing = missing
+
+    async def execute(self, query: str, *params: object) -> str:
+        self.inserts.append(query)
+        if len(self.inserts) > 5:
+            raise RuntimeError("runaway retry")
+        if len(self.inserts) <= self.missing:
+            raise postgres_module.asyncpg.UndefinedTableError(
+                'relation "tool_calls" does not exist'
+            )
+        return "INSERT 0 1"
+
+    async def close(self) -> None:
+        return None
+
+
+def _fake_entry_path(
+    monkeypatch: pytest.MonkeyPatch, failures: int = 0, missing: int = 0
+) -> tuple[list[str], list[str]]:
+    """Fake connection and bootstrap.
+
+    The first ``failures`` bootstraps raise, and the first ``missing`` inserts
+    report that the table does not exist.
+    """
+    bootstraps: list[str] = []
+    inserts: list[str] = []
+
+    async def fake_connect(*args: object, **kwargs: object) -> _EntryConn:
+        return _EntryConn(inserts, missing)
+
+    async def fake_ensure_schema_on_connection(**kwargs: object) -> None:
+        bootstraps.append(str(kwargs["schema_name"]))
+        if len(bootstraps) <= failures:
+            raise RuntimeError("bootstrap refused")
+
+    monkeypatch.setattr(postgres_module.asyncpg, "connect", fake_connect)
+    monkeypatch.setattr(
+        postgres_module,
+        "ensure_schema_on_connection",
+        fake_ensure_schema_on_connection,
+    )
+    return bootstraps, inserts
+
+
+def _entry_warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        postgres_module.LOGGER,
+        "warning",
+        lambda message, *args, **_kwargs: warnings.append(message % args),
+    )
+    return warnings
+
+
+def test_record_tool_call_sync_does_not_repeat_the_bootstrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bootstraps, inserts = _fake_entry_path(monkeypatch)
+    storage = PostgresStorage("postgresql://example.invalid/scribe")
+
+    for _ in range(3):
+        storage.record_tool_call_sync(session_id="session-1", tool_name="probe")
+
+    assert bootstraps == ["scribe"]
+    assert len(inserts) == 3
+
+
+def test_record_tool_call_sync_retries_a_failed_bootstrap_on_the_next_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bootstraps, inserts = _fake_entry_path(monkeypatch, failures=1)
+    warnings = _entry_warnings(monkeypatch)
+    storage = PostgresStorage("postgresql://example.invalid/scribe")
+
+    storage.record_tool_call_sync(session_id="session-1", tool_name="probe")
+    assert inserts == []
+    assert warnings == ["SQL tool logging failed in background thread: bootstrap refused"]
+
+    storage.record_tool_call_sync(session_id="session-1", tool_name="probe")
+    assert bootstraps == ["scribe", "scribe"]
+    assert len(inserts) == 1
+
+
+@pytest.mark.parametrize(
+    "ready, expected_bootstraps", [(True, 1), (False, 2)], ids=["ready", "not_ready"]
+)
+def test_record_tool_call_sync_retries_a_missing_table_only_once(
+    monkeypatch: pytest.MonkeyPatch, ready: bool, expected_bootstraps: int
+) -> None:
+    bootstraps, inserts = _fake_entry_path(monkeypatch, missing=99)
+    warnings = _entry_warnings(monkeypatch)
+    storage = PostgresStorage("postgresql://example.invalid/scribe")
+    storage._schema_ready = ready
+
+    storage.record_tool_call_sync(session_id="session-1", tool_name="probe")
+
+    assert len(inserts) == 2
+    assert len(bootstraps) == expected_bootstraps
+    assert len(warnings) == 1
+
+
+def test_record_tool_call_sync_is_not_ready_after_a_failed_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The table is reported missing once, and the rebuild for it fails.
+    bootstraps, inserts = _fake_entry_path(monkeypatch, failures=1, missing=1)
+    warnings = _entry_warnings(monkeypatch)
+    storage = PostgresStorage("postgresql://example.invalid/scribe")
+    storage._schema_ready = True
+
+    storage.record_tool_call_sync(session_id="session-1", tool_name="probe")
+    assert warnings == ["SQL tool logging failed in background thread: bootstrap refused"]
+
+    # The table is back, yet the rest of the schema was never confirmed.
+    storage.record_tool_call_sync(session_id="session-1", tool_name="probe")
+    assert bootstraps == ["scribe", "scribe"]
+    assert len(inserts) == 2
 
 
 @pytest.mark.asyncio

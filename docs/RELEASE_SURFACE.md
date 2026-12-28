@@ -1,9 +1,11 @@
 # Release Surface
 
-Updated: **2026-12-27**
-Applies to: **v3.3.90 development candidate; default projection, integration and fleet acceptance pending**
+Updated: **2026-12-28**
+Applies to: **v3.3.91 development candidate; default projection, integration and fleet acceptance pending**
 
 ## Development candidate
+
+The 3.3.91 checkpoint integrates the reviewed 2.15.44 repair. On PostgreSQL, the log entry of a tool call no longer runs the complete schema setup, which took the setup lock and replaced a trigger on `session_projects` each time. A storage instance runs it only until its schema is ready, and once more if an insert finds its table missing. If a table was dropped and the setup keeps failing, other storage calls of that instance report the setup error too, until the setup succeeds. Each entry still opens its own connection. A running server no longer puts its version of the trigger back when an older server on the same schema has replaced it; that happens at its next start. Package and live verification remain pending.
 
 The 3.3.90 checkpoint integrates the reviewed 2.15.43 repair: on PostgreSQL, `pg_trgm` goes into `public` when the role that will use it may use that schema, and otherwise into the Scribe schema being started, so a second Scribe schema in one database starts. An existing extension is never moved; the install guide says how to check it. The private server route now accepts `clear_session_project` from a token holder, and the public profile keeps refusing it. SQLite and PostgreSQL do not implement the operation yet and answer with an error that names it, so a client still cannot clear its binding. Behavioral, quality and security reviews passed at source level for the parts they apply to. Package and live verification remain pending.
 
