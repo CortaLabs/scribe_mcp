@@ -1,7 +1,13 @@
 # Release Surface
 
 Updated: **2026-12-27**
-Applies to: **2.15.42 exact preview-apply maintenance candidate**
+Applies to: **2.15.43 shared pg_trgm maintenance candidate**
+
+## 2.15.43 source candidate
+
+A database holds one `pg_trgm` extension. Server start and the bootstrap script now install it into `public` when that schema exists and the role that will use it has `USAGE` on it, and otherwise into the Scribe schema being started. Server start checks the connected role, the bootstrap script the application role it prepares. The installation runs under one database-wide lock, so schemas that start at the same time do not collide. An existing extension is never moved. `docs/INSTALL_AND_BOOTSTRAP.md` says how to find an extension that sits in a Scribe schema, and under which condition moving it to `public` is safe.
+
+Independent behavioral and quality reviews passed at source level. The 36 tests of the two changed test files pass on PostgreSQL 18.6; without the change to the schema choice seven of them fail. The neighboring storage tests give the same two failures as before the change, one from the PostgreSQL limit named under 2.15.42 and one that needs a tokenizer download. Known limits: where `public` cannot be used, a second Scribe schema cannot use the extension of the first one; a role that loses `USAGE` on `public` later fails its next start; other PostgreSQL versions and a move by an owner without superuser rights are untested. The full suite was not run. Package verification, live adoption and publication remain pending.
 
 ## 2.15.42 source candidate
 

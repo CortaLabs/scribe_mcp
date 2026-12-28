@@ -45,7 +45,11 @@ Scribe turns that into a tighter loop:
 
 ## Maintenance candidate
 
-Maintenance candidate: `scribe-mcp 2.15.42` · Updated: `2026-12-27`
+Maintenance candidate: `scribe-mcp 2.15.43` · Updated: `2026-12-27`
+
+On PostgreSQL, a second Scribe schema in the same database now starts: the `pg_trgm` extension goes into `public` when the role that will use it may use that schema, and otherwise into the Scribe schema being started. Before, it landed in the first Scribe schema and every other one failed with `operator class "gin_trgm_ops" does not exist`. An existing extension is never moved; [the install guide](docs/INSTALL_AND_BOOTSTRAP.md) says how to check it and when to move it.
+
+### Retained 2.15.42 evidence
 
 Applying a `manage_docs` preview now writes exactly the previewed bytes, also when the apply comes in a later second, and only to the previewed file. Before, a later apply of a document with frontmatter wrote the file and then reported `APPLY_RECEIPT_TARGET_DRIFT`, so a repeated call could duplicate text. If a write may have happened, the result now says so. Receipts issued by older versions for a document write are refused with a request for a new preview. Checked on SQLite; on PostgreSQL, previews still issue no apply receipts.
 
