@@ -620,10 +620,24 @@ def test_migration_007_classifies_unresolved_legacy_bindings_instead_of_refusing
                 """
             )
             foreign = (await _bindings(conn))["s-many"]
-            assert foreign["project_key"] is None
-            assert foreign["binding_state"] == "unresolved"
-            assert foreign["binding_state_reason"] == "project_identity_zero_matches"
+            # From 008 on an exact key and name select that project in any root.
+            assert foreign["project_key"] == "key-foreign"
+            assert foreign["binding_state"] == "resolved"
+            assert foreign["binding_state_reason"] is None
             assert foreign["binding_generation"] == 2
+
+            # The name alone still never leaves the session root.
+            await conn.execute(
+                "INSERT INTO scribe_sessions (session_id, repo_root) VALUES ('s-name', $1);",
+                _M007_ROOT,
+            )
+            await conn.execute(
+                "INSERT INTO session_projects (session_id, project_name) "
+                "VALUES ('s-name', 'foreign');"
+            )
+            named = (await _bindings(conn))["s-name"]
+            assert named["project_key"] is None
+            assert named["binding_state_reason"] == "project_identity_zero_matches"
 
             await conn.execute(
                 """
@@ -876,7 +890,15 @@ def test_postgres_fresh_bootstrap_repeated_binding_authority(m007_database) -> N
             )
             await conn.executemany(
                 "INSERT INTO scribe_sessions (session_id, repo_root) VALUES ($1, $2);",
-                [("s-valid", "/fixture/repo"), ("s-forged", "/fixture/repo"), ("s-foreign", "/fixture/repo")],
+                [
+                    ("s-valid", "/fixture/repo"),
+                    ("s-forged", "/fixture/repo"),
+                    ("s-foreign", "/fixture/repo"),
+                    ("s-name", "/fixture/repo"),
+                ],
+            )
+            await conn.execute(
+                "INSERT INTO session_projects (session_id, project_name) VALUES ('s-name', 'beta');"
             )
             await conn.executemany(
                 """
@@ -899,9 +921,13 @@ def test_postgres_fresh_bootstrap_repeated_binding_authority(m007_database) -> N
             assert bindings_before["s-forged"]["project_key"] is None
             assert bindings_before["s-forged"]["binding_state_reason"] == "project_key_mismatch"
             assert bindings_before["s-forged"]["binding_generation"] == 1
-            assert bindings_before["s-foreign"]["project_key"] is None
-            assert bindings_before["s-foreign"]["binding_state_reason"] == "project_identity_zero_matches"
+            # From 008 on an exact key and name select that project in any root,
+            # while the name alone never leaves the session root.
+            assert bindings_before["s-foreign"]["project_key"] == "pk-beta"
+            assert bindings_before["s-foreign"]["binding_state"] == "resolved"
             assert bindings_before["s-foreign"]["binding_generation"] == 1
+            assert bindings_before["s-name"]["project_key"] is None
+            assert bindings_before["s-name"]["binding_state_reason"] == "project_identity_zero_matches"
 
             constraints_before = await conn.fetch(
                 """
@@ -938,6 +964,390 @@ def test_postgres_fresh_bootstrap_repeated_binding_authority(m007_database) -> N
             assert await conn.fetchval(
                 "SELECT COUNT(*) FROM scribe_migrations WHERE name = $1;", _M007_NAME
             ) == 1
+        finally:
+            await conn.close()
+
+    run(body())
+
+
+# --- Postgres migration 008: the project key decides a binding ----------------
+
+_M008_FILE = "008_session_binding_api.sql"
+_M008_HOME = "/fixture/repo"
+_M008_AWAY = "/fixture/away"
+_CLASSIFIER = "session_projects_classify_binding"
+
+
+def _classifier_body(sql_text: str) -> str:
+    """The text between the classifier's dollar quotes, as pg_proc stores it."""
+    start = sql_text.index(f"CREATE OR REPLACE FUNCTION {_CLASSIFIER}()")
+    open_quote = sql_text.index("$$", start) + 2
+    return sql_text[open_quote : sql_text.index("$$;", open_quote)]
+
+
+async def _installed_body(conn) -> str:
+    rows = await conn.fetch(
+        """
+        SELECT p.prosrc
+        FROM pg_proc AS p
+        JOIN pg_namespace AS n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'scribe' AND p.proname = $1;
+        """,
+        _CLASSIFIER,
+    )
+    assert len(rows) == 1
+    return rows[0]["prosrc"]
+
+
+async def _enabled_triggers(conn) -> list:
+    return [
+        (row["tgname"], row["enabled"])
+        for row in await conn.fetch(
+            """
+            SELECT tgname, tgenabled::text AS enabled
+            FROM pg_trigger
+            WHERE tgrelid = 'scribe.session_projects'::regclass AND NOT tgisinternal
+            ORDER BY tgname;
+            """
+        )
+    ]
+
+
+def _pre_008_migrations(tmp_path: Path) -> Path:
+    import shutil
+
+    from scribe_mcp.storage.postgres import schema as schema_mod
+
+    target = tmp_path / "pre_008_migrations"
+    target.mkdir()
+    for path in sorted(schema_mod.MIGRATIONS_PATH.iterdir()):
+        if path.suffix == ".sql" and path.name < "008_":
+            shutil.copy(path, target / path.name)
+    return target
+
+
+async def _start(conn, **kwargs) -> None:
+    from scribe_mcp.storage.postgres import schema as schema_mod
+
+    await schema_mod.ensure_schema_on_connection(conn=conn, schema_name="scribe", **kwargs)
+
+
+async def _add_projects(conn, *projects) -> None:
+    await conn.executemany(
+        "INSERT INTO scribe_projects (name, repo_root, project_key, progress_log_path) "
+        "VALUES ($1, $2, $3, '/fixture/log.md');",
+        list(projects),
+    )
+
+
+async def _add_sessions(conn, *session_ids: str) -> None:
+    await conn.executemany(
+        "INSERT INTO scribe_sessions (session_id, repo_root) VALUES ($1, $2);",
+        [(session_id, _M008_HOME) for session_id in session_ids],
+    )
+
+
+async def _bind(conn, session_id: str, name, key=None) -> dict:
+    await conn.execute(
+        """
+        INSERT INTO session_projects (session_id, project_name, project_key)
+        VALUES ($1, $2, $3);
+        """,
+        session_id,
+        name,
+        key,
+    )
+    return (await _bindings(conn))[session_id]
+
+
+async def _update(conn, session_id: str, assignments: str, *args) -> dict:
+    await conn.execute(
+        f"UPDATE session_projects SET {assignments} WHERE session_id = $1;", session_id, *args
+    )
+    return (await _bindings(conn))[session_id]
+
+
+async def _row_versions(conn) -> list:
+    """Every column plus the physical row version, so a same-value rewrite shows."""
+    return [
+        tuple(row)
+        for row in await conn.fetch(
+            "SELECT ctid::text, xmin::text, * FROM session_projects ORDER BY session_id;"
+        )
+    ]
+
+
+async def _ledger(conn) -> dict:
+    return {
+        row["name"]: row["completed_at"]
+        for row in await conn.fetch("SELECT name, completed_at FROM scribe_migrations;")
+    }
+
+
+def _outcome(row: dict) -> tuple:
+    return (
+        row["project_name"],
+        row["project_key"],
+        row["binding_state"],
+        row["binding_state_reason"],
+        row["binding_generation"],
+    )
+
+
+@pytest.mark.postgres
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.parametrize("starting_point", ["empty", "before_007", "at_007"])
+def test_migration_008_every_starting_point_installs_one_cross_root_classifier(
+    m007_database, tmp_path, starting_point
+):
+    import asyncpg
+
+    from scribe_mcp.storage.postgres import schema as schema_mod
+
+    async def body() -> None:
+        conn = await asyncpg.connect(m007_database)
+        try:
+            if starting_point == "before_007":
+                await _bootstrap_pre_007(conn, tmp_path)
+            elif starting_point == "at_007":
+                await _start(conn, migrations_path=_pre_008_migrations(tmp_path))
+            await _start(conn)
+            await _start(conn)
+
+            await _add_projects(conn, ("away", _M008_AWAY, "pk-away"))
+            await _add_sessions(conn, "s-cross")
+            row = await _bind(conn, "s-cross", "away", "pk-away")
+            assert _outcome(row) == ("away", "pk-away", "resolved", None, 1)
+            assert await _enabled_triggers(conn) == [(_CLASSIFIER, "O")]
+
+            installed = await _installed_body(conn)
+            assert installed == _classifier_body(
+                (schema_mod.MIGRATIONS_PATH / _M008_FILE).read_text(encoding="utf-8")
+            )
+            assert installed == _classifier_body(
+                schema_mod.SCHEMA_PATH.read_text(encoding="utf-8")
+            )
+        finally:
+            await conn.close()
+
+    run(body())
+
+
+@pytest.mark.postgres
+@pytest.mark.regression
+@pytest.mark.storage
+def test_migration_008_alone_replaces_the_007_classifier(m007_database, tmp_path):
+    """Without init.sql in the way: the 008 file by itself changes the function."""
+    import asyncpg
+
+    from scribe_mcp.storage.postgres import schema as schema_mod
+
+    async def body() -> None:
+        conn = await asyncpg.connect(m007_database)
+        try:
+            await _start(conn, migrations_path=_pre_008_migrations(tmp_path))
+            await _add_projects(conn, ("away", _M008_AWAY, "pk-away"))
+            await _add_sessions(conn, "s-old", "s-new")
+            assert (await _bind(conn, "s-old", "away", "pk-away"))["binding_state"] == "unresolved"
+            before = await _row_versions(conn)
+
+            sql_008 = (schema_mod.MIGRATIONS_PATH / _M008_FILE).read_text(encoding="utf-8")
+            await conn.execute(sql_008)
+            await conn.execute(sql_008)
+
+            assert await _row_versions(conn) == before
+            assert await _installed_body(conn) == _classifier_body(sql_008)
+            assert await _enabled_triggers(conn) == [(_CLASSIFIER, "O")]
+            row = await _bind(conn, "s-new", "away", "pk-away")
+            assert _outcome(row) == ("away", "pk-away", "resolved", None, 1)
+        finally:
+            await conn.close()
+
+    run(body())
+
+
+@pytest.mark.postgres
+@pytest.mark.regression
+@pytest.mark.storage
+def test_migration_008_upgrade_and_reapply_rewrite_no_row(m007_database, tmp_path):
+    import asyncpg
+
+    from scribe_mcp.storage.postgres import schema as schema_mod
+
+    async def body() -> None:
+        conn = await asyncpg.connect(m007_database)
+        try:
+            await _start(conn, migrations_path=_pre_008_migrations(tmp_path))
+            await _add_projects(
+                conn,
+                ("home", _M008_HOME, "pk-home"),
+                ("away", _M008_AWAY, "pk-away"),
+            )
+            await _add_sessions(conn, "s-resolved", "s-zero", "s-cleared")
+            await _bind(conn, "s-resolved", "home", "pk-home")
+            await _bind(conn, "s-zero", "away", "pk-away")
+            await _bind(conn, "s-cleared", None)
+            await conn.execute("ALTER TABLE session_projects ADD COLUMN extension_note TEXT;")
+            await conn.execute(
+                "CREATE INDEX idx_extension_note ON session_projects (extension_note);"
+            )
+            await _update(conn, "s-resolved", "extension_note = 'kept'")
+            rows_before = await _row_versions(conn)
+            ledger_before = await _ledger(conn)
+
+            await _start(conn)
+            ledger_upgraded = await _ledger(conn)
+            assert set(ledger_upgraded) - set(ledger_before) == {f"sql:{_M008_FILE}"}
+            assert {name: ledger_upgraded[name] for name in ledger_before} == ledger_before
+
+            await _start(conn)
+            await conn.execute(
+                (schema_mod.MIGRATIONS_PATH / _M008_FILE).read_text(encoding="utf-8")
+            )
+            assert await _ledger(conn) == ledger_upgraded
+            assert await _row_versions(conn) == rows_before
+            assert await conn.fetchval("SELECT to_regclass('scribe.idx_extension_note') IS NOT NULL;")
+        finally:
+            await conn.close()
+
+    run(body())
+
+
+@pytest.mark.postgres
+@pytest.mark.regression
+@pytest.mark.storage
+def test_migration_008_supplied_key_must_match_one_project_and_its_name(m007_database):
+    import asyncpg
+
+    async def body() -> None:
+        conn = await asyncpg.connect(m007_database)
+        try:
+            await _start(conn)
+            await _add_projects(
+                conn,
+                ("same", _M008_HOME, "pk-same-home"),
+                ("same", _M008_AWAY, "pk-same-away"),
+                ("away", _M008_AWAY, "pk-away"),
+                ("twice", _M008_HOME, "pk-twice"),
+                ("twice", _M008_AWAY, "pk-twice"),
+            )
+            cases = {
+                # session id: (name, supplied key, stored key, reason)
+                "s-away": ("same", "pk-same-away", "pk-same-away", None),
+                "s-home": ("same", "pk-same-home", "pk-same-home", None),
+                "s-wrong-name": ("same", "pk-away", None, "project_key_mismatch"),
+                "s-unknown": ("same", "pk-nowhere", None, "project_key_mismatch"),
+                "s-padded": ("away", " pk-away ", None, "project_key_mismatch"),
+                "s-blank": ("same", "   ", None, "project_key_missing"),
+                "s-empty": ("same", "", None, "project_key_missing"),
+                "s-unnamed": (None, "pk-away", None, "project_name_absent"),
+                "s-duplicate": ("twice", "pk-twice", None, "project_identity_ambiguous"),
+                # Name only: the session root alone, never another root.
+                "s-name": ("same", None, "pk-same-home", None),
+                "s-name-away": ("away", None, None, "project_identity_zero_matches"),
+            }
+            await _add_sessions(conn, *cases)
+            for session_id, (name, supplied, stored, reason) in cases.items():
+                row = await _bind(conn, session_id, name, supplied)
+                state = "resolved" if stored else "unresolved"
+                assert _outcome(row) == (name, stored, state, reason, 1), session_id
+
+            await conn.execute(
+                "ALTER TABLE session_projects DROP CONSTRAINT session_projects_session_id_fkey;"
+            )
+            orphan = await _bind(conn, "s-gone", "away", "pk-away")
+            assert _outcome(orphan) == ("away", None, "unresolved", "session_missing", 1)
+        finally:
+            await conn.close()
+
+    run(body())
+
+
+@pytest.mark.postgres
+@pytest.mark.regression
+@pytest.mark.storage
+def test_migration_008_generation_follows_cross_root_binding_changes_only(m007_database):
+    import asyncpg
+
+    async def body() -> None:
+        conn = await asyncpg.connect(m007_database)
+        try:
+            await _start(conn)
+            await _add_projects(
+                conn,
+                ("home", _M008_HOME, "pk-home"),
+                ("away", _M008_AWAY, "pk-away"),
+            )
+            await _add_sessions(conn, "s-life")
+            await _bind(conn, "s-life", "away", "pk-away")
+
+            touched = await _update(conn, "s-life", "updated_at = NOW(), binding_generation = 900")
+            assert _outcome(touched) == ("away", "pk-away", "resolved", None, 1)
+
+            changed = await _update(
+                conn, "s-life", "project_name = 'home', project_key = 'pk-home'"
+            )
+            assert _outcome(changed) == ("home", "pk-home", "resolved", None, 2)
+
+            # A changed name with the old key still in the row is a name write:
+            # it stays in the session root.
+            by_name = await _update(conn, "s-life", "project_name = 'away'")
+            assert _outcome(by_name) == (
+                "away", None, "unresolved", "project_identity_zero_matches", 3
+            )
+
+            cleared = await _update(conn, "s-life", "project_name = NULL, project_key = 'pk-away'")
+            assert _outcome(cleared) == (None, None, "unresolved", "project_name_absent", 4)
+            again = await _update(conn, "s-life", "project_name = NULL")
+            assert _outcome(again) == _outcome(cleared)
+
+            rebound = await _update(
+                conn, "s-life", "project_name = 'away', project_key = 'pk-away'"
+            )
+            assert _outcome(rebound) == ("away", "pk-away", "resolved", None, 5)
+        finally:
+            await conn.close()
+
+    run(body())
+
+
+@pytest.mark.postgres
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.parametrize(
+    ("assignments", "reason"),
+    [
+        # A later ordinary write still carries the key of the deleted project.
+        ("updated_at = NOW()", "project_key_mismatch"),
+        # The key is taken off the row while the name stays.
+        ("project_key = NULL", "project_key_missing"),
+    ],
+)
+def test_migration_008_deleted_target_never_repoints_to_the_same_name(
+    m007_database, assignments, reason
+):
+    import asyncpg
+
+    async def body() -> None:
+        conn = await asyncpg.connect(m007_database)
+        try:
+            await _start(conn)
+            await _add_projects(
+                conn,
+                ("same", _M008_HOME, "pk-same-home"),
+                ("same", _M008_AWAY, "pk-same-away"),
+            )
+            await _add_sessions(conn, "s-target", "s-sibling")
+            await _bind(conn, "s-target", "same", "pk-same-away")
+            await _bind(conn, "s-sibling", "same", "pk-same-home")
+            sibling_before = (await _row_versions(conn))[0]
+
+            await conn.execute("DELETE FROM scribe_projects WHERE project_key = 'pk-same-away';")
+            row = await _update(conn, "s-target", assignments)
+
+            assert _outcome(row) == ("same", None, "unresolved", reason, 2)
+            assert (await _row_versions(conn))[0] == sibling_before
         finally:
             await conn.close()
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import sqlite3
@@ -58,10 +59,10 @@ def _write_init(tmp_path: Path, *statements: str) -> Path:
 @pytest.mark.core
 @pytest.mark.regression
 @pytest.mark.storage
-def test_fresh_init_uses_migration_007_binding_classifier(test_agent: str) -> None:
+def test_fresh_init_uses_migration_008_binding_classifier(test_agent: str) -> None:
     init_sql = postgres_schema.SCHEMA_PATH.read_text(encoding="utf-8")
     migration_sql = (
-        postgres_schema.MIGRATIONS_PATH / "007_reliability_receipts.sql"
+        postgres_schema.MIGRATIONS_PATH / "008_session_binding_api.sql"
     ).read_text(encoding="utf-8")
     classifier = "CREATE OR REPLACE FUNCTION session_projects_classify_binding()"
     init_start = init_sql.index(classifier)
@@ -70,6 +71,17 @@ def test_fresh_init_uses_migration_007_binding_classifier(test_agent: str) -> No
     migration_end = migration_sql.index("$$;", migration_start) + len("$$;")
 
     assert init_sql[init_start:init_end] == migration_sql[migration_start:migration_end]
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_applied_migration_007_bytes_are_frozen(test_agent: str) -> None:
+    applied = (postgres_schema.MIGRATIONS_PATH / "007_reliability_receipts.sql").read_bytes()
+
+    assert hashlib.sha256(applied).hexdigest() == (
+        "9eda9e27741c18e3400921e3b9cb61a0a086ec429e05d1a08b77c9a9741688a8"
+    )
 
 
 @pytest.mark.core

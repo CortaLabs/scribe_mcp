@@ -114,6 +114,7 @@ db/postgres_migrations/004_tool_call_correlation_metadata.sql
 db/postgres_migrations/005_apply_preview_receipts.sql
 db/postgres_migrations/006_unique_transport_session_index.sql
 db/postgres_migrations/007_reliability_receipts.sql
+db/postgres_migrations/008_session_binding_api.sql
 plugins_bundle/claude/.claude-plugin/plugin.json
 plugins_bundle/claude/.mcp.json
 plugins_bundle/claude/agents/scribe-architect.md
