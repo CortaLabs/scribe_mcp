@@ -16,6 +16,7 @@ from urllib.parse import quote_plus, urlsplit, urlunsplit
 import asyncpg
 
 from scribe_mcp.config.settings import settings
+from scribe_mcp.storage.postgres.schema import ensure_pg_trgm
 
 DEFAULT_SUPERUSER_HOST = "127.0.0.1"
 DEFAULT_SUPERUSER_PORT = 5432
@@ -311,11 +312,12 @@ async def _ensure_schema_and_privileges(cfg: BootstrapConfig) -> None:
     )
     conn = await asyncpg.connect(superuser_app_dsn)
     try:
-        await conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm;")
         await conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema_sql};")
         await conn.execute(f"ALTER SCHEMA {schema_sql} OWNER TO {admin_sql};")
         await conn.execute(f"GRANT ALL PRIVILEGES ON DATABASE {db_sql} TO {app_sql};")
         await conn.execute(f"GRANT USAGE, CREATE ON SCHEMA {schema_sql} TO {app_sql};")
+        # After the grant: the application role must be able to use the fallback schema.
+        await ensure_pg_trgm(conn, cfg.schema_name, cfg.app_user)
         await conn.execute(f"GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA {schema_sql} TO {app_sql};")
         await conn.execute(f"GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA {schema_sql} TO {app_sql};")
         await conn.execute(

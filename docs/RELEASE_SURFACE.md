@@ -1,9 +1,11 @@
 # Release Surface
 
 Updated: **2026-12-27**
-Applies to: **v3.3.89 development candidate; default projection, integration and fleet acceptance pending**
+Applies to: **v3.3.90 development candidate; default projection, integration and fleet acceptance pending**
 
 ## Development candidate
+
+The 3.3.90 checkpoint integrates the reviewed 2.15.43 repair: on PostgreSQL, `pg_trgm` goes into `public` when the role that will use it may use that schema, and otherwise into the Scribe schema being started, so a second Scribe schema in one database starts. An existing extension is never moved; the install guide says how to check it. The private server route now accepts `clear_session_project` from a token holder, and the public profile keeps refusing it. SQLite and PostgreSQL do not implement the operation yet and answer with an error that names it, so a client still cannot clear its binding. Behavioral, quality and security reviews passed at source level for the parts they apply to. Package and live verification remain pending.
 
 The 3.3.89 checkpoint integrates the reviewed 2.15.42 repair. A `manage_docs` apply writes the values its preview was made with, so the applied file has exactly the predicted bytes, and it writes only the file bound in the receipt. Another path is refused before the first write. After a possible write the result says that the document may have been changed and must be read before a retry. Receipts now have version 2; version 1 receipts for a document write are refused with a request for a new preview. Package and live verification remain pending.
 

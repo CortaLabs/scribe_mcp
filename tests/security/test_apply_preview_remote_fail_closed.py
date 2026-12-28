@@ -9,6 +9,7 @@ from starlette.testclient import TestClient
 
 import scribe_mcp.server as server_module
 import scribe_mcp.server_sse as sse_module
+from scribe_mcp.storage.base import StorageBackend
 
 
 APPLY_PREVIEW_OPERATIONS = frozenset(
@@ -98,3 +99,144 @@ def test_authenticated_transport_rejects_missing_auth_before_dispatch(monkeypatc
 
     assert response.status_code == 401
     backend.claim_apply_preview_receipt.assert_not_awaited()
+
+
+CLEAR_OPERATION = "clear_session_project"
+CLEAR_URL = f"/api/v1/backend/{CLEAR_OPERATION}"
+CLEAR_ARGS = {"session_id": "session-1", "expected_generation": 2}
+TOKEN_HEADERS = {"Authorization": "Bearer internal-secret"}
+
+
+@pytest.fixture()
+def running_transport():
+    with (
+        patch(
+            "scribe_mcp.server.begin_transport_operation",
+            new=AsyncMock(return_value="running"),
+        ),
+        patch("scribe_mcp.server.end_transport_operation", new=AsyncMock()),
+    ):
+        yield
+
+
+def _clear_backend(monkeypatch, *, public_release: bool) -> MagicMock:
+    backend = MagicMock()
+    backend.clear_session_project = AsyncMock(return_value=None)
+    backend.get_session_project = AsyncMock(return_value=None)
+    monkeypatch.setattr(server_module, "storage_backend", backend)
+    monkeypatch.setattr(sse_module, "_is_public_release_transport", lambda: public_release)
+    return backend
+
+
+def _with_token_auth(app: Starlette) -> Starlette:
+    app.add_middleware(sse_module.TransportAuthMiddleware, expected_auth_token="internal-secret")
+    return app
+
+
+def test_clear_session_project_is_private_profile_only() -> None:
+    assert CLEAR_OPERATION in sse_module._LEGACY_OPERATION_ALLOWLIST
+    assert CLEAR_OPERATION in sse_module.PUBLIC_RELEASE_DENIED_OPERATIONS
+    assert CLEAR_OPERATION not in sse_module.PUBLIC_RELEASE_ALLOWED_OPERATIONS
+    assert sse_module._operation_is_permitted(CLEAR_OPERATION, public_release=False)
+    assert not sse_module._operation_is_permitted(CLEAR_OPERATION, public_release=True)
+
+
+def test_token_holder_reaches_clear_session_project(
+    monkeypatch, backend_app: Starlette, running_transport
+) -> None:
+    backend = _clear_backend(monkeypatch, public_release=False)
+
+    with TestClient(_with_token_auth(backend_app), raise_server_exceptions=False) as client:
+        response = client.post(CLEAR_URL, json=CLEAR_ARGS, headers=TOKEN_HEADERS)
+
+    assert response.status_code == 200
+    assert response.json() == {"result": None}
+    backend.clear_session_project.assert_awaited_once_with(**CLEAR_ARGS)
+
+
+def test_missing_token_cannot_clear_session_project(
+    monkeypatch, backend_app: Starlette, running_transport
+) -> None:
+    backend = _clear_backend(monkeypatch, public_release=False)
+
+    with TestClient(_with_token_auth(backend_app), raise_server_exceptions=False) as client:
+        response = client.post(CLEAR_URL, json=CLEAR_ARGS)
+
+    assert response.status_code == 401
+    backend.clear_session_project.assert_not_awaited()
+
+
+def test_public_release_token_holder_cannot_clear_session_project(
+    monkeypatch, backend_app: Starlette, running_transport
+) -> None:
+    backend = _clear_backend(monkeypatch, public_release=True)
+
+    with TestClient(_with_token_auth(backend_app), raise_server_exceptions=False) as client:
+        response = client.post(CLEAR_URL, json=CLEAR_ARGS, headers=TOKEN_HEADERS)
+
+    assert response.status_code == 403
+    assert response.json()["type"] == "ForbiddenOperation"
+    backend.clear_session_project.assert_not_awaited()
+
+
+def test_public_release_rejects_whole_batch_containing_clear(monkeypatch, running_transport) -> None:
+    backend = _clear_backend(monkeypatch, public_release=True)
+    backend.list_projects = AsyncMock(return_value=[])
+    app = Starlette(routes=[Route("/api/v1/batch", sse_module.handle_batch, methods=["POST"])])
+    # list_projects is allowed on its own; the batch must still run nothing.
+    operations = [
+        {"op": "list_projects", "args": {}},
+        {"op": CLEAR_OPERATION, "args": CLEAR_ARGS},
+    ]
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/api/v1/batch", json={"operations": operations})
+
+    assert response.status_code == 403
+    assert response.json()["type"] == "ForbiddenOperation"
+    backend.list_projects.assert_not_awaited()
+    backend.clear_session_project.assert_not_awaited()
+
+
+class _BackendWithoutClear:
+    """A backend that still has only the abstract base method."""
+
+    clear_session_project = StorageBackend.clear_session_project
+
+
+def test_clear_on_unimplemented_backend_is_a_named_error(
+    monkeypatch, backend_app: Starlette, running_transport
+) -> None:
+    monkeypatch.setattr(server_module, "storage_backend", _BackendWithoutClear())
+    monkeypatch.setattr(sse_module, "_is_public_release_transport", lambda: False)
+
+    with TestClient(backend_app, raise_server_exceptions=False) as client:
+        response = client.post(CLEAR_URL, json=CLEAR_ARGS)
+
+    assert response.status_code == 500
+    body = response.json()
+    assert "result" not in body
+    assert body["type"] == "NotImplementedError"
+    assert CLEAR_OPERATION in body["error"]
+    assert "not implemented" in body["error"]
+
+
+def test_batched_clear_on_unimplemented_backend_is_a_named_error(
+    monkeypatch, running_transport
+) -> None:
+    monkeypatch.setattr(server_module, "storage_backend", _BackendWithoutClear())
+    monkeypatch.setattr(sse_module, "_is_public_release_transport", lambda: False)
+    app = Starlette(routes=[Route("/api/v1/batch", sse_module.handle_batch, methods=["POST"])])
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/api/v1/batch",
+            json={"operations": [{"op": CLEAR_OPERATION, "args": CLEAR_ARGS}]},
+        )
+
+    (item,) = response.json()["results"]
+    assert item["ok"] is False
+    assert "result" not in item
+    assert item["type"] == "NotImplementedError"
+    assert CLEAR_OPERATION in item["error"]
+    assert "not implemented" in item["error"]
