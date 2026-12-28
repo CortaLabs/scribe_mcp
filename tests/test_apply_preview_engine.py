@@ -346,6 +346,7 @@ async def test_storage_unavailable_is_stable_and_non_mutating(tmp_path: Path) ->
         "ok": False,
         "code": "APPLY_RECEIPT_STORAGE_UNAVAILABLE",
         "replayed": False,
+        "error": _MAY_HAVE_CHANGED,
     }
     assert executor.execute_calls == 0
 
@@ -526,7 +527,43 @@ async def test_interrupted_version_one_receipt_is_judged_by_the_document(
 
     assert result["code"] == code
     assert executor.execute_calls == 0
+    assert "Nothing was written" not in result.get("error", "")
+    if code == "APPLY_RECEIPT_INVALID":
+        assert _MAY_HAVE_CHANGED in result["error"]
+        again = await service.apply(
+            receipt=affordance.receipt, execution_context=_context(root), executor=executor
+        )
+        assert again["error"] == result["error"]
     if text is None:
         assert "error" not in result
     else:
         assert text in result["error"]
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"target_binding_json": "not-json"}, {"receipt_version": 9}],
+)
+@pytest.mark.parametrize("interrupted", [True, False])
+async def test_unreadable_row_warns_only_after_an_earlier_attempt(
+    tmp_path: Path, changes: dict[str, object], interrupted: bool
+) -> None:
+    root, storage, service, affordance = await _issued(tmp_path)
+    token, record = next(iter(storage.records.items()))
+    earlier = _interrupted() if interrupted else {}
+    storage.records[token] = replace(record, **changes, **earlier)
+    executor = Executor(initial={"sha256": "before"}, after={"sha256": "after"})
+
+    result = await service.apply(
+        receipt=affordance.receipt, execution_context=_context(root), executor=executor
+    )
+
+    assert result["code"] == "APPLY_RECEIPT_INVALID"
+    assert result.get("error") == (_MAY_HAVE_CHANGED if interrupted else None)
+    other = await service.apply(
+        receipt=affordance.receipt,
+        execution_context=_context(root, run_id="other"),
+        executor=executor,
+    )
+    assert "error" not in other
+    assert executor.execute_calls == 0
