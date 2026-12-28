@@ -496,6 +496,9 @@ _READBACK_FAULTS = {
     "unresolved": ("000_fault", "NEW.project_key := 'missing-project-key';"),
     "another_key": ("000_fault", "SELECT name, project_key INTO NEW.project_name, NEW.project_key "
                                  "FROM scribe_projects WHERE name = 'beta';"),
+    # Only the key differs: the other project carries the requested name.
+    "another_key_same_name": ("000_fault", "SELECT project_key INTO NEW.project_key FROM scribe_projects "
+                                           "WHERE name = NEW.project_name AND project_key <> NEW.project_key;"),
     "another_name": ("zzz_fault", "NEW.project_name := 'beta';"),
 }
 
