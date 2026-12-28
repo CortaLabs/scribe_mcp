@@ -45,7 +45,7 @@ Scribe turns that into a tighter loop:
 
 ## Current release highlights
 
-Development candidate: `scribe-mcp 3.3.91` · Updated: `2026-12-28`
+Development candidate: `scribe-mcp 3.3.92` · Updated: `2026-12-28`
 
 Repository discovery uses only public markers such as `.git` and `.scribe`; private workspace files no longer select a repository root.
 

@@ -1,9 +1,11 @@
 # Release Surface
 
 Updated: **2026-12-28**
-Applies to: **v3.3.91 development candidate; default projection, integration and fleet acceptance pending**
+Applies to: **v3.3.92 development candidate; default projection, integration and fleet acceptance pending**
 
 ## Development candidate
+
+The 3.3.92 checkpoint integrates the reviewed 2.15.45 repair. Several processes can start at once on a SQLite file that does not exist yet: a step that adds a column accepts that another process has just added exactly that column, and only the switch to WAL is repeated on a lock error, for a bounded time. The project registry opens the same file and is repaired the same way; if it cannot be opened, the log says why, once per process. Package and live verification remain pending.
 
 The 3.3.91 checkpoint integrates the reviewed 2.15.44 repair. On PostgreSQL, the log entry of a tool call no longer runs the complete schema setup, which took the setup lock and replaced a trigger on `session_projects` each time. A storage instance runs it only until its schema is ready, and once more if an insert finds its table missing. If a table was dropped and the setup keeps failing, other storage calls of that instance report the setup error too, until the setup succeeds. Each entry still opens its own connection. A running server no longer puts its version of the trigger back when an older server on the same schema has replaced it; that happens at its next start. Package and live verification remain pending.
 

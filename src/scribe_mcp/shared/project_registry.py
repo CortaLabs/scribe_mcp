@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -10,6 +11,8 @@ import sqlite3
 
 from scribe_mcp.config.settings import settings
 from scribe_mcp.storage.models import ProjectRecord
+
+logger = logging.getLogger(__name__)
 
 _DOC_KEY_ALIASES: Dict[str, str] = {
     "architecture_guide": "architecture",
@@ -86,15 +89,22 @@ class ProjectRegistry:
         self._ensure_schema()
 
     def _connect(self, *, row_factory: bool = False) -> sqlite3.Connection:
+        # Imported here, as the schema is below: shared/ loads before storage/.
+        from scribe_mcp.storage.sqlite.internals import set_journal_mode
+
         conn = sqlite3.connect(
             self._db_path,
             timeout=self._timeout_seconds,
             check_same_thread=False,
         )
-        if row_factory:
-            conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms};")
-        conn.execute("PRAGMA journal_mode = WAL;")
+        try:
+            if row_factory:
+                conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout = {self._busy_timeout_ms};")
+            set_journal_mode(conn, "WAL", limit_seconds=self._timeout_seconds)
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
     # ------------------------------------------------------------------
@@ -619,6 +629,7 @@ class ProjectRegistry:
             # Reuse the storage schema authority. Registry bootstrap must never
             # create reduced lookalike tables because SQLite's IF NOT EXISTS
             # would preserve that incomplete shape and break storage startup.
+            from scribe_mcp.storage.sqlite.migrations import tolerate_existing_column
             from scribe_mcp.storage.sqlite.schema import (
                 CORE_TABLE_STATEMENTS,
                 PLANNING_TABLE_STATEMENTS,
@@ -638,7 +649,8 @@ class ProjectRegistry:
             def add_column(name: str, ddl: str) -> None:
                 if name in existing:
                     return
-                cursor.execute(f"ALTER TABLE scribe_projects ADD COLUMN {ddl}")
+                with tolerate_existing_column(name):
+                    cursor.execute(f"ALTER TABLE scribe_projects ADD COLUMN {ddl}")
 
             # New registry-focused fields for v1
             add_column("description", "description TEXT")
@@ -651,7 +663,8 @@ class ProjectRegistry:
             cursor.execute("PRAGMA table_info(dev_plans)")
             dev_plan_columns = {row[1] for row in cursor.fetchall()}
             if "plan_type" not in dev_plan_columns:
-                cursor.execute("ALTER TABLE dev_plans ADD COLUMN plan_type TEXT")
+                with tolerate_existing_column("plan_type"):
+                    cursor.execute("ALTER TABLE dev_plans ADD COLUMN plan_type TEXT")
             conn.commit()
 
     @staticmethod
@@ -992,7 +1005,9 @@ def get_runtime_project_registry() -> RuntimeProjectRegistry:
                     "message": "Planning-doc drift advisories require sqlite storage backend in standalone mode.",
                 }
             )
-    except Exception:
+    except Exception as exc:
+        # The facade below is cached, so this is said once per process.
+        logger.warning("Project registry is unavailable in this process: %s", exc)
         registry = None
         advisory_context.update(
             {
