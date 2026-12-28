@@ -119,7 +119,7 @@ If you already manage environment variables another way, mirror the values from 
 
 ### PostgreSQL: where `pg_trgm` is installed
 
-A database holds one `pg_trgm` extension. Scribe installs it into `public` when that schema exists and the connecting role has `USAGE` on it, and otherwise into the Scribe schema being started. An existing installation is never moved. The bootstrap script checks its own superuser connection, so also make sure the application role can use `public` if other Scribe schemas are to share the extension.
+A database holds one `pg_trgm` extension. Scribe installs it into `public` when that schema exists and the role that will use it has `USAGE` on it, and otherwise into the Scribe schema being started. At server start that is the connected role; the bootstrap script checks the application role it prepares. An existing installation is never moved.
 
 Some databases have `pg_trgm` inside one Scribe schema. There, every other Scribe schema fails to start with `operator class "gin_trgm_ops" does not exist`. To check:
 

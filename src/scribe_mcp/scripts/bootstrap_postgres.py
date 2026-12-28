@@ -313,10 +313,11 @@ async def _ensure_schema_and_privileges(cfg: BootstrapConfig) -> None:
     conn = await asyncpg.connect(superuser_app_dsn)
     try:
         await conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema_sql};")
-        await ensure_pg_trgm(conn, cfg.schema_name)
         await conn.execute(f"ALTER SCHEMA {schema_sql} OWNER TO {admin_sql};")
         await conn.execute(f"GRANT ALL PRIVILEGES ON DATABASE {db_sql} TO {app_sql};")
         await conn.execute(f"GRANT USAGE, CREATE ON SCHEMA {schema_sql} TO {app_sql};")
+        # After the grant: the application role must be able to use the fallback schema.
+        await ensure_pg_trgm(conn, cfg.schema_name, cfg.app_user)
         await conn.execute(f"GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA {schema_sql} TO {app_sql};")
         await conn.execute(f"GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA {schema_sql} TO {app_sql};")
         await conn.execute(

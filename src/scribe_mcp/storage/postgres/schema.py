@@ -15,10 +15,12 @@ from scribe_mcp.config.paths import db_init_sql, postgres_migrations_dir
 SCHEMA_PATH = db_init_sql()
 MIGRATIONS_PATH = postgres_migrations_dir()
 PG_TRGM_EXTENSION_SQL = "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;"
-# public when the connected role may use it, else the Scribe schema being started.
+# public when the role may use it, else the Scribe schema being started. The role
+# is $2, or the connected one when $2 is NULL.
 _PG_TRGM_TARGET_SQL = (
     "SELECT nspname FROM pg_namespace WHERE nspname IN ('public', $1) "
-    "AND has_schema_privilege(oid, 'USAGE') ORDER BY nspname <> 'public' LIMIT 1;"
+    "AND has_schema_privilege(COALESCE($2::name, current_user), oid, 'USAGE') "
+    "ORDER BY nspname <> 'public' LIMIT 1;"
 )
 # An extension is one per database, so its lock cannot be keyed on a schema.
 _PG_TRGM_LOCK_KEY = "scribe_mcp:extension:pg_trgm"
@@ -118,23 +120,24 @@ def _is_additive_index_before_migration(statement: str, exc: asyncpg.PostgresErr
     return "correlation_id" in str(exc)
 
 
-async def ensure_pg_trgm(conn: asyncpg.Connection, schema_name: str) -> None:
-    """Install pg_trgm where the connected role can use it; never move it.
+async def ensure_pg_trgm(
+    conn: asyncpg.Connection, schema_name: str, role: str | None = None
+) -> None:
+    """Install pg_trgm where the role that will use it can; never move it.
 
-    It goes into ``public`` when that schema exists and the role has USAGE on
-    it, so every Scribe schema can resolve ``gin_trgm_ops``. Otherwise it goes
-    into ``schema_name``, which must exist. With neither usable nothing is
-    installed here and the schema DDL that follows reports the error.
-    ``IF NOT EXISTS`` alone does not survive two concurrent installs.
+    ``role`` defaults to the connected role. The extension goes into ``public``
+    when that schema exists and the role has USAGE on it, so every Scribe schema
+    can resolve ``gin_trgm_ops``. Otherwise it goes into ``schema_name``, which
+    must exist. With neither usable nothing is installed here and the schema DDL
+    that follows reports the error. ``IF NOT EXISTS`` alone does not survive two
+    concurrent installs.
 
     Limit: where ``public`` is not usable, a second Scribe schema cannot use the
     pg_trgm installed in the first one, and its start fails. No grants are added.
-    The check covers the connected role only, so a bootstrap run by a superuser
-    says nothing about what the application role may use.
     """
     await conn.execute("SELECT pg_advisory_lock(hashtext($1));", _PG_TRGM_LOCK_KEY)
     try:
-        target = await conn.fetchval(_PG_TRGM_TARGET_SQL, schema_name)
+        target = await conn.fetchval(_PG_TRGM_TARGET_SQL, schema_name, role)
         if target == "public":
             await conn.execute(PG_TRGM_EXTENSION_SQL)
         elif target is not None:
