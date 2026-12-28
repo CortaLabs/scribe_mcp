@@ -415,3 +415,234 @@ def test_bootstrap_script_names_public_for_pg_trgm(
         assert await _trgm_schema(fresh_database) == "public"
 
     asyncio.run(run())
+
+
+# --- a role that may not use public ------------------------------------------
+#
+# pg_trgm goes to public only when the connected role can use it there;
+# otherwise it goes into the Scribe schema being started.
+
+_TRGM_IDENTITY_SQL = (
+    "SELECT e.oid, n.nspname FROM pg_extension e JOIN pg_namespace n "
+    "ON n.oid = e.extnamespace WHERE e.extname = 'pg_trgm'"
+)
+_MOVE_PG_TRGM_SQL = "ALTER EXTENSION pg_trgm SET SCHEMA public;"
+
+
+@pytest.fixture
+def scribe_role(fresh_database: str):
+    """A plain role that may create schemas in the disposable database."""
+    role = f"scribe_role_{uuid.uuid4().hex[:10]}"
+    database = urlsplit(fresh_database).path.lstrip("/")
+    try:
+        asyncio.run(_execute_once(fresh_database, f'CREATE ROLE "{role}" NOLOGIN;'))
+    except asyncpg.InsufficientPrivilegeError:
+        pytest.skip("The restricted-role bootstrap needs CREATEROLE")
+    try:
+        asyncio.run(
+            _execute_once(
+                fresh_database,
+                f'GRANT "{role}" TO CURRENT_USER;'
+                f'GRANT CONNECT, CREATE ON DATABASE "{database}" TO "{role}";',
+            )
+        )
+        yield role
+    finally:
+        asyncio.run(
+            _execute_once(
+                fresh_database,
+                f'DROP OWNED BY "{role}" CASCADE; DROP ROLE "{role}";',
+            )
+        )
+
+
+async def _connect_as(dsn: str, role: str, schema_name: str) -> asyncpg.Connection:
+    conn = await asyncpg.connect(
+        dsn, server_settings={"search_path": f"{schema_name},public"}
+    )
+    await conn.execute(f'SET ROLE "{role}";')
+    return conn
+
+
+async def _start_as(dsn: str, role: str, schema_name: str) -> None:
+    conn = await _connect_as(dsn, role, schema_name)
+    try:
+        assert await conn.fetchval("SELECT current_user") == role
+        await schema_mod.ensure_schema_on_connection(conn=conn, schema_name=schema_name)
+    finally:
+        await conn.close()
+
+
+async def _public_privileges(dsn: str, role: str) -> tuple[bool, bool]:
+    conn = await asyncpg.connect(dsn)
+    try:
+        row = await conn.fetchrow(
+            "SELECT has_schema_privilege($1, 'public', 'USAGE'), "
+            "has_schema_privilege($1, 'public', 'CREATE')",
+            role,
+        )
+        return row[0], row[1]
+    finally:
+        await conn.close()
+
+
+async def _snapshot(dsn: str, schema_name: str) -> tuple[object, ...]:
+    """What a repeated start must leave as it is."""
+    conn = await asyncpg.connect(dsn)
+    try:
+        extension = await conn.fetchrow(_TRGM_IDENTITY_SQL)
+        relations = await conn.fetch(
+            "SELECT c.oid, c.relname FROM pg_class c JOIN pg_namespace n "
+            "ON n.oid = c.relnamespace WHERE n.nspname = $1 ORDER BY c.oid",
+            schema_name,
+        )
+        migrations = await conn.fetch(
+            f'SELECT name, completed_at FROM "{schema_name}".scribe_migrations '
+            "ORDER BY name"
+        )
+        return (
+            tuple(extension),
+            [tuple(row) for row in relations],
+            [tuple(row) for row in migrations],
+        )
+    finally:
+        await conn.close()
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_role_without_usage_on_public_starts_with_pg_trgm_in_its_schema(
+    fresh_database: str, scribe_role: str
+) -> None:
+    async def run() -> None:
+        await _execute_once(fresh_database, "REVOKE ALL ON SCHEMA public FROM PUBLIC;")
+        assert await _public_privileges(fresh_database, scribe_role) == (False, False)
+
+        await _start_as(fresh_database, scribe_role, "scribe_first")
+        assert await _trgm_schema(fresh_database) == "scribe_first"
+        before = await _snapshot(fresh_database, "scribe_first")
+        await _start_as(fresh_database, scribe_role, "scribe_first")
+        assert await _snapshot(fresh_database, "scribe_first") == before
+
+        # A second schema cannot reach the extension, and the start says so.
+        with pytest.raises(asyncpg.UndefinedObjectError, match="gin_trgm_ops"):
+            await _start_as(fresh_database, scribe_role, "scribe_second")
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_database_without_public_schema_starts(
+    fresh_database: str, scribe_role: str
+) -> None:
+    async def run() -> None:
+        await _execute_once(fresh_database, "DROP SCHEMA public CASCADE;")
+
+        await _start_as(fresh_database, scribe_role, "scribe_first")
+        assert await _trgm_schema(fresh_database) == "scribe_first"
+        before = await _snapshot(fresh_database, "scribe_first")
+        await _start_as(fresh_database, scribe_role, "scribe_first")
+        assert await _snapshot(fresh_database, "scribe_first") == before
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_bootstrap_script_without_public_schema(
+    fresh_database: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        await _execute_once(fresh_database, "DROP SCHEMA public CASCADE;")
+        await _run_bootstrap_script(fresh_database, "scribe", tmp_path, monkeypatch)
+        assert await _trgm_schema(fresh_database) == "scribe"
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_role_with_usage_but_no_create_on_public_uses_public(
+    fresh_database: str, scribe_role: str
+) -> None:
+    async def run() -> None:
+        await _execute_once(
+            fresh_database,
+            "REVOKE CREATE ON SCHEMA public FROM PUBLIC;"
+            "GRANT USAGE ON SCHEMA public TO PUBLIC;",
+        )
+        assert await _public_privileges(fresh_database, scribe_role) == (True, False)
+
+        await _start_as(fresh_database, scribe_role, "scribe_first")
+        assert await _trgm_schema(fresh_database) == "public"
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_failed_start_leaves_no_pg_trgm_where_the_role_cannot_use_it(
+    fresh_database: str, scribe_role: str
+) -> None:
+    async def run() -> None:
+        # Neither public nor the existing Scribe schema is usable by the role.
+        await _execute_once(
+            fresh_database,
+            "REVOKE ALL ON SCHEMA public FROM PUBLIC; CREATE SCHEMA scribe_closed;",
+        )
+        with pytest.raises(asyncpg.PostgresError):
+            await _start_as(fresh_database, scribe_role, "scribe_closed")
+        assert await _trgm_schema(fresh_database) is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.regression
+def test_moving_pg_trgm_to_public_lets_a_second_schema_start(
+    fresh_database: str, scribe_role: str
+) -> None:
+    doc = (REPO_ROOT / "docs/INSTALL_AND_BOOTSTRAP.md").read_text(encoding="utf-8")
+    assert _MOVE_PG_TRGM_SQL in doc
+
+    async def search(schema_name: str) -> float:
+        conn = await _connect_as(fresh_database, scribe_role, schema_name)
+        try:
+            await conn.execute(
+                "INSERT INTO document_sections (project_root, file_path, content, file_hash) "
+                "VALUES ('/trgm', 'note.md', 'trigram search note', 'h')"
+            )
+            return await conn.fetchval(
+                "SELECT similarity(content, $1) FROM document_sections "
+                "WHERE content % $1",
+                "trigram search",
+            )
+        finally:
+            await conn.close()
+
+    async def run() -> None:
+        await _execute_once(
+            fresh_database,
+            f'CREATE SCHEMA scribe_first AUTHORIZATION "{scribe_role}";'
+            "CREATE EXTENSION pg_trgm WITH SCHEMA scribe_first;",
+        )
+        await _start_as(fresh_database, scribe_role, "scribe_first")
+        with pytest.raises(asyncpg.UndefinedObjectError, match="gin_trgm_ops"):
+            await _start_as(fresh_database, scribe_role, "scribe_second")
+
+        # The documented command, run by the superuser.
+        await _execute_once(fresh_database, _MOVE_PG_TRGM_SQL)
+
+        for schema_name in ("scribe_first", "scribe_second"):
+            await _start_as(fresh_database, scribe_role, schema_name)
+            assert await search(schema_name) > 0.3
+        assert await _trgm_schema(fresh_database) == "public"
+
+    asyncio.run(run())

@@ -56,7 +56,8 @@ class _FakeSchemaConn:
 
     async def fetchval(self, query: str, *args: object) -> object:
         self.queries.append((query, args))
-        return None
+        # The pg_trgm probe asks whether public is usable.
+        return True if "has_schema_privilege" in query else None
 
     async def close(self) -> None:
         self.closed = True
@@ -230,10 +231,12 @@ def test_ensure_schema_and_privileges_enables_pg_trgm_only(
     asyncio.run(bootstrap_module._ensure_schema_and_privileges(cfg))
 
     queries = [query for query, _args in conn.queries]
-    assert queries[1] == "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;"
-    assert "pg_advisory_lock" in queries[0]
-    assert "pg_advisory_unlock" in queries[2]
-    assert any(query == 'CREATE SCHEMA IF NOT EXISTS "scribe";' for query in queries)
+    # The Scribe schema exists first; the target is chosen under the lock.
+    assert queries[0] == 'CREATE SCHEMA IF NOT EXISTS "scribe";'
+    assert "pg_advisory_lock" in queries[1]
+    assert "has_schema_privilege" in queries[2]
+    assert queries[3] == "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;"
+    assert "pg_advisory_unlock" in queries[4]
     assert all("vector" not in query.lower() for query in queries)
 
 
