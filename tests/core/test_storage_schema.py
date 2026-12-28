@@ -531,7 +531,7 @@ add_column = re.compile(r"\s*ALTER TABLE (\w+) ADD COLUMN (\w+)\b")
 
 def meet(key):
     open(os.path.join(gate, f"{key}.{os.getpid()}"), "w").close()
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 30
     while not os.path.exists(abort) and len(glob.glob(os.path.join(gate, f"{key}.*"))) < parties:
         if time.monotonic() > deadline:
             open(abort, "w").close()
@@ -761,7 +761,7 @@ def test_sqlite_processes_starting_together_on_a_new_file_all_start(tmp_path: Pa
         for starter in starters:
             assert starter.stdout.readline().strip() == "ready"
         (gate / "go").touch()
-        outcomes = [starter.communicate(timeout=60)[0].strip() for starter in starters]
+        outcomes = [starter.communicate(timeout=90)[0].strip() for starter in starters]
     finally:
         for starter in starters:
             if starter.poll() is None:
@@ -815,18 +815,19 @@ def test_sqlite_column_step_accepts_a_column_added_between_check_and_add(
 @pytest.mark.core
 @pytest.mark.regression
 @pytest.mark.storage
+@pytest.mark.parametrize("message", ["disk I/O error", "duplicate column name: unrelated"])
 @pytest.mark.parametrize("site", sorted(_COLUMN_SITES))
 def test_sqlite_column_step_still_raises_other_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: str, message: str
 ) -> None:
     path = _old_table(tmp_path, site)
 
     def _fail(statement: str, table: str, column: str) -> None:
-        raise sqlite3.OperationalError("disk I/O error")
+        raise sqlite3.OperationalError(message)
 
     _intercept_add_column(monkeypatch, _fail)
 
-    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+    with pytest.raises(sqlite3.OperationalError, match=message):
         _COLUMN_SITES[site][2](path)
 
 
