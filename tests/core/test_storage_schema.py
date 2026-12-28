@@ -2482,6 +2482,13 @@ def test_sqlite_binding_startup_sweep_repairs_without_reattaching(tmp_path: Path
                            (None, None, "unresolved", "project_name_absent", 4)),
         "s-valid-cross": (("same", "pk-same-away", 6, "resolved", None),
                           ("same", "pk-same-away", "resolved", None, 6)),
+        "s-valid-bad-generation": (("same", "pk-same-away", 0, "resolved", None),
+                                   ("same", "pk-same-away", "resolved", None, 1)),
+        # A key that was never classified decides; a reason forbids it.
+        "s-unclassified-key": (("same", "pk-same-away", 1, "unresolved", None),
+                               ("same", "pk-same-away", "resolved", None, 2)),
+        "s-reasoned-key": (("same", "pk-same-away", 3, "unresolved", "project_key_missing"),
+                           ("same", None, "unresolved", "project_key_missing", 4)),
     }
     path, conn = _binding_db(tmp_path, *rows)
     conn.execute("PRAGMA ignore_check_constraints=ON")
