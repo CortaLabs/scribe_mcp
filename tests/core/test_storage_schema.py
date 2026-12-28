@@ -969,6 +969,7 @@ def test_sqlite_switch_to_wal_gives_up_on_a_lock_that_stays(
     path = tmp_path / "held.db"
     holder = _write_locked(path, "DELETE")
     monkeypatch.setattr(sqlite_internals, "SQLITE_TIMEOUT_SECONDS", 0.3)
+    monkeypatch.setattr(sqlite_internals, "SQLITE_BUSY_TIMEOUT_MS", 10)  # not the bound
     seen = _watch_journal_switch(monkeypatch)
 
     started = time.monotonic()
@@ -981,7 +982,7 @@ def test_sqlite_switch_to_wal_gives_up_on_a_lock_that_stays(
 
     assert 0.3 <= elapsed < 5
     assert 1 < seen["attempts"] < 100
-    assert seen["closed"] == 2  # the failed connection and the holder
+    assert seen["closed"] == 1  # the holder was opened before the count began
 
 
 @pytest.mark.core
