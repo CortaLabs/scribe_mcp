@@ -2477,7 +2477,9 @@ class PostgresStorage(StorageBackend):
                 try:
                     await _insert()
                 except asyncpg.UndefinedTableError:
-                    # The schema or the table was dropped since.
+                    # The schema or the table was dropped since. Not ready
+                    # until the rebuild succeeds, or a failed one would stick.
+                    self._schema_ready = False
                     await _bootstrap()
                     await _insert()
             finally:
