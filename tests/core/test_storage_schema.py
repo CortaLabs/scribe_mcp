@@ -510,8 +510,11 @@ import re  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 
 import scribe_mcp  # noqa: E402
+from scribe_mcp.shared import project_registry  # noqa: E402
+from scribe_mcp.shared.project_registry import ProjectRegistry  # noqa: E402
 from scribe_mcp.storage.sqlite import compat_migrations  # noqa: E402
 from scribe_mcp.storage.sqlite import internals as sqlite_internals  # noqa: E402
 from scribe_mcp.storage.sqlite import migrations as sqlite_migrations  # noqa: E402
@@ -539,19 +542,32 @@ def meet(key):
             open(abort, "w").close()
         time.sleep(0.002)
 
-class GatedConnection(sqlite3.Connection):
+def gate_add_column(sql):
+    match = add_column.match(sql)
+    if match:
+        meet("-".join(match.groups()))
+
+class GatedCursor(sqlite3.Cursor):
     def execute(self, sql, *args):
-        match = add_column.match(sql)
-        if match:
-            meet("-".join(match.groups()))
+        gate_add_column(sql)
+        return super().execute(sql, *args)
+
+class GatedConnection(sqlite3.Connection):
+    def cursor(self, factory=GatedCursor):
+        return super().cursor(factory)
+
+    def execute(self, sql, *args):
+        gate_add_column(sql)
         return super().execute(sql, *args)
 
 real_connect = sqlite3.connect
 sqlite3.connect = lambda *a, **k: real_connect(*a, **{**k, "factory": GatedConnection})
 
+from scribe_mcp.shared.project_registry import ProjectRegistry
 from scribe_mcp.storage.sqlite import SQLiteStorage
 
 async def main():
+    ProjectRegistry(database)
     storage = SQLiteStorage(database)
     try:
         await storage.setup()
@@ -606,11 +622,22 @@ def _intercept_add_column(monkeypatch: pytest.MonkeyPatch, before_add) -> None:
     """Call ``before_add(statement, table, column)`` ahead of every ADD COLUMN."""
     real_connect = sqlite3.connect
 
-    class _Connection(sqlite3.Connection):
+    def _hook(sql: str) -> None:
+        match = _ADD_COLUMN.match(sql)
+        if match:
+            before_add(sql, *match.groups())
+
+    class _Cursor(sqlite3.Cursor):
         def execute(self, sql, *args):
-            match = _ADD_COLUMN.match(sql)
-            if match:
-                before_add(sql, *match.groups())
+            _hook(sql)
+            return super().execute(sql, *args)
+
+    class _Connection(sqlite3.Connection):
+        def cursor(self, factory=_Cursor):
+            return super().cursor(factory)
+
+        def execute(self, sql, *args):
+            _hook(sql)
             return super().execute(sql, *args)
 
     monkeypatch.setattr(
@@ -668,8 +695,40 @@ def _run_tool_call_metadata(path: Path) -> None:
         conn.close()
 
 
+def _run_registry(path: Path) -> None:
+    ProjectRegistry(path)
+
+
+_REGISTRY_COLUMNS = [
+    (name, "TEXT", 0, None)
+    for name in (
+        "description",
+        "status",
+        "last_entry_at",
+        "last_access_at",
+        "last_status_change",
+        "tags",
+        "meta",
+    )
+]
+
+
 # site: (table before the columns exist, table, runner, columns it has to add)
 _COLUMN_SITES = {
+    "registry_projects": (
+        "CREATE TABLE scribe_projects (id INTEGER PRIMARY KEY, name TEXT)",
+        "scribe_projects",
+        _run_registry,
+        _REGISTRY_COLUMNS,
+    ),
+    "registry_dev_plans": (
+        "CREATE TABLE scribe_projects (id INTEGER PRIMARY KEY, name TEXT, "
+        + ", ".join(f"{column[0]} TEXT" for column in _REGISTRY_COLUMNS)
+        + "); CREATE TABLE dev_plans (id INTEGER PRIMARY KEY, project_id INTEGER)",
+        "dev_plans",
+        _run_registry,
+        [("plan_type", "TEXT", 0, None)],
+    ),
     "ensure_column": (
         "CREATE TABLE example (id INTEGER PRIMARY KEY)",
         "example",
@@ -717,7 +776,7 @@ _COLUMN_SITES = {
 def _old_table(tmp_path: Path, site: str) -> Path:
     path = tmp_path / f"{site}.db"
     conn = sqlite3.connect(path)
-    conn.execute(_COLUMN_SITES[site][0])
+    conn.executescript(_COLUMN_SITES[site][0])
     conn.commit()
     conn.close()
     return path
@@ -747,6 +806,8 @@ def test_sqlite_processes_starting_together_on_a_new_file_all_start(tmp_path: Pa
         os.environ,
         PYTHONPATH=f"{source}{os.pathsep}{source.parent}",
         SCRIBE_SQLITE_BUSY_TIMEOUT_MS="10000",
+        SCRIBE_REGISTRY_DB_TIMEOUT_SECONDS="10",
+        SCRIBE_REGISTRY_DB_BUSY_TIMEOUT_MS="10000",
     )
     starters = [
         subprocess.Popen(
@@ -773,9 +834,10 @@ def test_sqlite_processes_starting_together_on_a_new_file_all_start(tmp_path: Pa
     assert outcomes == ["started"] * parties
     # The processes really did meet: one column per check-then-add step.
     assert len(list(gate.glob("scribe_projects-status.*"))) == parties
-    assert len(list(gate.glob("scribe_projects-repo_id.*"))) == parties
+    assert len(list(gate.glob("scribe_projects-bridge_id.*"))) == parties
 
     single = tmp_path / "single.db"
+    ProjectRegistry(single)
     _set_up_once(single)
     assert _schema_snapshot(database) == _schema_snapshot(single)
 
@@ -793,7 +855,7 @@ def test_sqlite_setup_accepts_every_column_added_by_another_connection(
 
     _set_up_once(contended)
 
-    assert {"scribe_projects.status", "scribe_projects.repo_id"} <= set(won)
+    assert {"scribe_projects.status", "scribe_projects.bridge_id"} <= set(won)
     assert _schema_snapshot(contended) == _schema_snapshot(single)
 
 
@@ -1018,3 +1080,110 @@ def test_sqlite_connect_to_a_wal_file_does_not_wait_for_its_writer(
 
     assert seen["attempts"] == 1
     assert sleeps == []
+
+
+# The project registry opens the same file, often before the storage does.
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_registry_survives_a_refused_switch_to_wal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "registry.db"
+    holder = _write_locked(path, "DELETE")
+    refusals: list[bool] = []
+
+    def _release() -> None:
+        if not refusals:
+            holder.execute("COMMIT")
+        refusals.append(True)
+
+    _watch_journal_switch(monkeypatch, refused=_release)
+    try:
+        ProjectRegistry(path)
+    finally:
+        holder.close()
+
+    assert refusals == [True]
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_registry_switch_to_wal_is_bounded_by_the_registry_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "held.db"
+    holder = _write_locked(path, "DELETE")
+    monkeypatch.setenv("SCRIBE_REGISTRY_DB_TIMEOUT_SECONDS", "0.3")
+    monkeypatch.setenv("SCRIBE_REGISTRY_DB_BUSY_TIMEOUT_MS", "10")
+    monkeypatch.setattr(sqlite_internals, "SQLITE_TIMEOUT_SECONDS", 30.0)  # not the bound
+    seen = _watch_journal_switch(monkeypatch)
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            ProjectRegistry(path)
+    finally:
+        elapsed = time.monotonic() - started
+        holder.close()
+
+    assert 0.3 <= elapsed < 5
+    assert seen["closed"] == 1
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_runtime_registry_that_cannot_be_opened_is_warned_about_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def _refuse() -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(
+        project_registry,
+        "settings",
+        SimpleNamespace(
+            storage_backend="sqlite",
+            mode="standalone",
+            db_url="",
+            remote_server_url="",
+            public_release=False,
+            release_profile="internal",
+        ),
+    )
+    monkeypatch.setattr(project_registry, "ProjectRegistry", _refuse)
+    monkeypatch.setattr(project_registry, "_RUNTIME_REGISTRY", None)
+
+    with caplog.at_level(logging.WARNING, logger=project_registry.__name__):
+        first = project_registry.get_runtime_project_registry()
+        second = project_registry.get_runtime_project_registry()
+
+    assert first is second and first.available is False
+    assert first.get_registry_advisory_context()["reason_code"] == "runtime_registry_bootstrap_error"
+    warnings = [r for r in caplog.records if r.name == project_registry.__name__]
+    assert [r.levelno for r in warnings] == [logging.WARNING]
+    assert "database is locked" in warnings[0].getMessage()
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.parametrize("added_elsewhere", [False, True])
+def test_sqlite_docs_json_addition_is_logged_only_by_the_process_that_made_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    added_elsewhere: bool,
+) -> None:
+    path = _old_table(tmp_path, "docs_json")
+    if added_elsewhere:
+        _add_from_another_connection(monkeypatch, path)
+
+    with caplog.at_level(logging.INFO, logger=__name__):
+        _run_docs_json(path)
+
+    assert ("Successfully added docs_json" in caplog.text) is not added_elsewhere
