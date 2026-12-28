@@ -1402,3 +1402,45 @@ async def test_create_keeps_uppercase_time_variables_and_caller_values(
         )
     finally:
         await storage.close()
+
+
+# --- an edit apply writes only the previewed file -----------------------------
+
+
+@pytest.mark.parametrize("case", ["append", "replace_section", "status_update"])
+async def test_edit_refuses_when_the_name_points_to_another_file(
+    tmp_path: Path, test_agent: str, clock: _Clock, case: str
+) -> None:
+    project, _, storage, state_manager, execution = await _lifecycle_setup(tmp_path)
+    doc = "checklist" if case == "status_update" else "notes"
+    try:
+        previewed = await _register_document(storage, project, doc, frontmatter=True)
+        other = previewed.with_name("OTHER.md")
+        other.write_bytes(previewed.read_bytes())
+        before = previewed.read_bytes()
+        arguments, _ = _mutation(case, previewed)
+        with _isolated_runtime(state_manager, storage, project, execution):
+            preview = await manage_docs(
+                doc=doc, dry_run=True, agent=test_agent, **arguments
+            )
+            receipt = preview["apply"]["receipt"]
+            project["docs"][doc] = str(other)
+            await storage.update_project_docs(
+                str(project["name"]),
+                json.dumps(project["docs"]),
+                repo_root=str(project["root"]),
+            )
+            clock.advance()
+            first = await _apply(receipt, test_agent)
+            after_first = (previewed.read_bytes(), other.read_bytes())
+            _interrupt(storage)
+            retried = await _apply(receipt, test_agent)
+
+        assert first["code"] == "APPLY_RECEIPT_TARGET_DRIFT", first
+        assert "error" not in first
+        assert after_first == (before, before)
+        assert retried["code"] == "APPLY_RECEIPT_TARGET_DRIFT", retried
+        assert "may have been changed" in retried["error"]
+        assert (previewed.read_bytes(), other.read_bytes()) == (before, before)
+    finally:
+        await storage.close()
