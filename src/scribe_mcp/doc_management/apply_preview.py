@@ -22,7 +22,18 @@ from scribe_mcp.storage.models import ApplyPreviewClaimResult, ApplyPreviewRecei
 
 logger = logging.getLogger(__name__)
 
-_RECEIPT_VERSION = 1
+# Version 2 receipts retain the values generated at preview, so code that does
+# not know them refuses the receipt. Version 1 receipts stay readable.
+_RECEIPT_VERSION = 2
+_READABLE_RECEIPT_VERSIONS = frozenset({1, _RECEIPT_VERSION})
+_MAY_HAVE_CHANGED = "The document may have been changed. Read it before retrying."
+_NEW_PREVIEW_NEEDED = (
+    "This receipt cannot be applied exactly. Nothing was written. Request a new preview."
+)
+_NEW_PREVIEW_AFTER_ATTEMPT = (
+    f"{_MAY_HAVE_CHANGED} This receipt cannot be applied exactly. Request a new preview."
+)
+_STORED_ERRORS = (_MAY_HAVE_CHANGED, _NEW_PREVIEW_NEEDED, _NEW_PREVIEW_AFTER_ATTEMPT)
 _DEFAULT_TTL_SECONDS = 600
 _HARD_MAX_TTL_SECONDS = 1800
 _DEFAULT_CLAIM_LEASE_SECONDS = 60
@@ -164,6 +175,14 @@ def _public_result(code: str, *, replayed: bool = False) -> dict[str, object]:
     return {"ok": code in {"APPLY_RECEIPT_APPLIED", "APPLY_RECEIPT_REPLAYED"}, "code": code, "replayed": replayed}
 
 
+def _with_warning(result: dict[str, object]) -> dict[str, object]:
+    """Mark a failure that may have followed a write."""
+
+    if not result.get("ok"):
+        result["error"] = _MAY_HAVE_CHANGED
+    return result
+
+
 def _success_result(*, correlation_id: str, replayed: bool) -> dict[str, object]:
     code = "APPLY_RECEIPT_REPLAYED" if replayed else "APPLY_RECEIPT_APPLIED"
     return {
@@ -282,16 +301,24 @@ class ApplyPreviewService:
         try:
             record = await self._storage.fetch_apply_preview_receipt(token_sha256)
         except Exception:
-            return _public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE")
+            # Without the row, an earlier write cannot be ruled out.
+            return _with_warning(_public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE"))
         if record is None or record.token_sha256 != token_sha256:
             return _public_result("APPLY_RECEIPT_INVALID")
-        if record.receipt_version != _RECEIPT_VERSION:
-            return _public_result("APPLY_RECEIPT_INVALID")
+        # An earlier attempt with this receipt may already have written.
+        may_have_written = record.state in {"applying", "applied"} or (
+            self._stored_error(record) in (_MAY_HAVE_CHANGED, _NEW_PREVIEW_AFTER_ATTEMPT)
+        )
+        if record.receipt_version not in _READABLE_RECEIPT_VERSIONS:
+            return self._unreadable(record, execution_context, may_have_written)
         if record.expires_at <= datetime.now(timezone.utc) and record.state not in {
             "applied",
             "failed_terminal",
         }:
-            return _public_result("APPLY_RECEIPT_EXPIRED")
+            expired = _public_result("APPLY_RECEIPT_EXPIRED")
+            if may_have_written and self._scope_matches(record, execution_context):
+                return _with_warning(expired)
+            return expired
         if not self._scope_matches(record, execution_context):
             return _public_result("APPLY_RECEIPT_SCOPE_MISMATCH")
 
@@ -301,7 +328,7 @@ class ApplyPreviewService:
             precondition = _decode_json_object(record.precondition_json)
             predicted_after = _decode_json_object(record.predicted_after_json)
         except (TypeError, ValueError, json.JSONDecodeError):
-            return _public_result("APPLY_RECEIPT_INVALID")
+            return self._unreadable(record, execution_context, may_have_written)
 
         preflight_code, expected_targets = await self._preflight(
             record=record,
@@ -310,22 +337,27 @@ class ApplyPreviewService:
             executor=executor,
         )
         if preflight_code is not None:
-            return _public_result(preflight_code)
+            refused = _public_result(preflight_code)
+            return _with_warning(refused) if may_have_written else refused
 
         try:
             claim = await self._storage.claim_apply_preview_receipt(
                 token_sha256, lease_seconds=self._claim_lease_seconds
             )
         except Exception:
-            return _public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE")
+            unavailable = _public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE")
+            return _with_warning(unavailable) if may_have_written else unavailable
+        may_have_written = may_have_written or claim.status in {"busy", "recovery"}
         claim_code = self._claim_outcome(claim)
         if claim_code is not None:
             if claim.status == "terminal" and claim.record is not None:
                 return self._terminal_replay(claim.record)
-            return _public_result(claim_code)
+            refused = _public_result(claim_code)
+            return _with_warning(refused) if may_have_written else refused
         claimed = claim.record
         if claimed is None or claimed.token_sha256 != token_sha256:
-            return _public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE")
+            unavailable = _public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE")
+            return _with_warning(unavailable) if may_have_written else unavailable
 
         try:
             async with document_mutation_locks(expected_targets):
@@ -341,6 +373,7 @@ class ApplyPreviewService:
                     return await self._finalize_failure(
                         claimed,
                         recheck_code or "APPLY_RECEIPT_TARGET_DRIFT",
+                        may_have_written=may_have_written,
                     )
                 current = _json_object(
                     await executor.inspect_apply_preview_state(
@@ -350,9 +383,11 @@ class ApplyPreviewService:
                 if claim.status == "recovery" and current == predicted_after:
                     finalized, finalize_error = await self._finalize_success(claimed)
                     if finalize_error is not None:
-                        return _public_result(finalize_error)
+                        return _with_warning(_public_result(finalize_error))
                     if finalized is None:
-                        return _public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE")
+                        return _with_warning(
+                            _public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE")
+                        )
                     result = _success_result(
                         correlation_id=claimed.audit_correlation_id, replayed=True
                     )
@@ -370,7 +405,24 @@ class ApplyPreviewService:
                         if claim.status == "recovery"
                         else "APPLY_RECEIPT_TARGET_DRIFT"
                     )
-                    return await self._finalize_failure(claimed, code)
+                    return await self._finalize_failure(
+                        claimed, code, may_have_written=may_have_written
+                    )
+                if (
+                    claimed.receipt_version < _RECEIPT_VERSION
+                    and self._writes_generated_values(binding)
+                ):
+                    return await self._finalize_failure(
+                        claimed,
+                        "APPLY_RECEIPT_INVALID",
+                        may_have_written=may_have_written,
+                        error=(
+                            _NEW_PREVIEW_AFTER_ATTEMPT
+                            if may_have_written
+                            else _NEW_PREVIEW_NEEDED
+                        ),
+                    )
+                written_before, may_have_written = may_have_written, True
                 execution_result = _json_object(
                     await executor.execute_retained_intent(
                         action=claimed.action,
@@ -387,6 +439,8 @@ class ApplyPreviewService:
                         code
                         if isinstance(code, str) and code.startswith("APPLY_RECEIPT_")
                         else "APPLY_RECEIPT_RECOVERY_REQUIRED",
+                        may_have_written=written_before
+                        or execution_result.get("refused_before_write") is not True,
                     )
                 observed_after = _json_object(
                     await executor.inspect_apply_preview_state(
@@ -395,23 +449,40 @@ class ApplyPreviewService:
                 )
                 if observed_after != predicted_after:
                     return await self._finalize_failure(
-                        claimed, "APPLY_RECEIPT_TARGET_DRIFT"
+                        claimed,
+                        "APPLY_RECEIPT_RECOVERY_REQUIRED",
+                        may_have_written=True,
                     )
                 finalized, finalize_error = await self._finalize_success(claimed)
                 if finalize_error is not None:
-                    return _public_result(finalize_error)
+                    return _with_warning(_public_result(finalize_error))
                 if finalized is None:
-                    return _public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE")
+                    return _with_warning(
+                        _public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE")
+                    )
         except (WriteBarrierError, PermissionError):
-            return await self._finalize_failure(claimed, "APPLY_RECEIPT_POLICY_DENIED")
+            return await self._finalize_failure(
+                claimed,
+                "APPLY_RECEIPT_POLICY_DENIED",
+                may_have_written=may_have_written,
+            )
         except Exception:
             return await self._finalize_failure(
-                claimed, "APPLY_RECEIPT_RECOVERY_REQUIRED"
+                claimed,
+                "APPLY_RECEIPT_RECOVERY_REQUIRED",
+                may_have_written=may_have_written,
             )
 
         result = _success_result(correlation_id=claimed.audit_correlation_id, replayed=False)
         self._log_result(claimed, result)
         return result
+
+    @staticmethod
+    def _writes_generated_values(binding: Mapping[str, object]) -> bool:
+        """True for a document write; rehome moves bytes and adds none."""
+
+        target = binding.get("target")
+        return not (isinstance(target, dict) and "rehome" in target)
 
     def _scope_matches(self, record: ApplyPreviewReceiptRecord, context: object) -> bool:
         return all(_context_value(context, name) == getattr(record, name) for name in _SCOPE_FIELDS)
@@ -486,11 +557,38 @@ class ApplyPreviewService:
         }.get(claim.status)
 
     @staticmethod
-    def _terminal_replay(record: ApplyPreviewReceiptRecord) -> dict[str, object]:
+    def _stored_error(record: ApplyPreviewReceiptRecord) -> str | None:
+        """The fixed error text retained with a terminal failure, if any."""
+
+        try:
+            stored = _decode_json_object(record.terminal_result_json or "{}")
+        except (TypeError, ValueError):
+            return None
+        error = stored.get("error")
+        return error if error in _STORED_ERRORS else None
+
+    def _unreadable(
+        self,
+        record: ApplyPreviewReceiptRecord,
+        execution_context: object,
+        may_have_written: bool,
+    ) -> dict[str, object]:
+        """Refuse a row this code cannot use, warning only its own scope."""
+
+        result = _public_result("APPLY_RECEIPT_INVALID")
+        if may_have_written and self._scope_matches(record, execution_context):
+            return _with_warning(result)
+        return result
+
+    def _terminal_replay(self, record: ApplyPreviewReceiptRecord) -> dict[str, object]:
         if record.state == "applied":
             return _success_result(correlation_id=record.audit_correlation_id, replayed=True)
         code = record.terminal_result_code or "APPLY_RECEIPT_RECOVERY_REQUIRED"
-        return _public_result(code, replayed=True)
+        result = _public_result(code, replayed=True)
+        error = self._stored_error(record)
+        if error is not None:
+            result["error"] = error
+        return result
 
     async def _finalize_success(
         self, record: ApplyPreviewReceiptRecord
@@ -513,9 +611,18 @@ class ApplyPreviewService:
             return None, "APPLY_RECEIPT_STORAGE_UNAVAILABLE"
 
     async def _finalize_failure(
-        self, record: ApplyPreviewReceiptRecord, code: str
+        self,
+        record: ApplyPreviewReceiptRecord,
+        code: str,
+        *,
+        may_have_written: bool = False,
+        error: str | None = None,
     ) -> dict[str, object]:
         result = _public_result(code)
+        if error is not None:
+            result["error"] = error
+        elif may_have_written:
+            _with_warning(result)
         if code == "APPLY_RECEIPT_RECOVERY_REQUIRED":
             self._log_result(record, result)
             return result
@@ -528,9 +635,11 @@ class ApplyPreviewService:
                 result_json=_encode_json(result),
             )
         except LookupError:
-            return _public_result("APPLY_RECEIPT_RECOVERY_REQUIRED")
+            # Another attempt owns the receipt now and may write.
+            return _with_warning(_public_result("APPLY_RECEIPT_RECOVERY_REQUIRED"))
         except Exception:
-            return _public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE")
+            unavailable = _public_result("APPLY_RECEIPT_STORAGE_UNAVAILABLE")
+            return _with_warning(unavailable) if may_have_written else unavailable
         self._log_result(record, result)
         return result
 

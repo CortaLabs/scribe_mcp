@@ -10,10 +10,12 @@ import hashlib
 import logging
 import tempfile
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import IO, Any, AsyncContextManager, AsyncIterator, Dict, Optional, Sequence
+from typing import IO, Any, AsyncContextManager, AsyncIterator, Dict, Mapping, Optional, Sequence
 
 # Import with absolute paths from scribe_mcp root
 from scribe_mcp.doc_management import errors as doc_errors
@@ -308,6 +310,98 @@ async def _document_mutation_lock(
         yield
 
 
+@dataclass
+class GenerationStamp:
+    """Values a preview generated, which its apply must write again.
+
+    Server-side only: no public argument or response carries them.
+    """
+
+    at: datetime
+    actor_id: Optional[str] = None
+    # Set during an apply of a document receipt: the only path it may write.
+    bound_path: Optional[str] = None
+    refused: bool = False
+
+    def as_payload(self) -> Dict[str, Optional[str]]:
+        return {"at": self.at.isoformat(), "actor_id": self.actor_id}
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, Any]) -> "GenerationStamp":
+        return cls(at=datetime.fromisoformat(payload["at"]), actor_id=payload.get("actor_id"))
+
+
+_generation_stamp: ContextVar[Optional[GenerationStamp]] = ContextVar(
+    "scribe_generation_stamp", default=None
+)
+
+
+# An apply that would write anywhere but the previewed path returns this.
+REFUSED_OTHER_PATH: Mapping[str, object] = {
+    "ok": False,
+    "code": "APPLY_RECEIPT_TARGET_DRIFT",
+    "refused_before_write": True,
+}
+
+
+def refuses_other_path(path: Path) -> bool:
+    """True, and remembered, when an apply would write a path it did not preview."""
+
+    stamp = _generation_stamp.get()
+    if stamp is None or stamp.bound_path is None or str(path.resolve()) == stamp.bound_path:
+        return False
+    stamp.refused = True
+    return True
+
+
+def new_generation_stamp() -> GenerationStamp:
+    return GenerationStamp(at=utcnow())
+
+
+def current_generation_stamp() -> Optional[GenerationStamp]:
+    return _generation_stamp.get()
+
+
+@contextmanager
+def pinned_generation(stamp: Optional[GenerationStamp]):
+    """Use ``stamp`` for generated values inside this block; ``None`` changes nothing."""
+
+    if stamp is None:
+        yield
+        return
+    token = _generation_stamp.set(stamp)
+    try:
+        yield
+    finally:
+        _generation_stamp.reset(token)
+
+
+def generated_at() -> datetime:
+    stamp = _generation_stamp.get()
+    return stamp.at if stamp else utcnow()
+
+
+def template_time_variables(project: Mapping[str, Any]) -> Dict[str, str]:
+    """Time variables to hand a template so a pinned render does not read the clock."""
+
+    stamp = _generation_stamp.get()
+    now = generated_at()
+    text = now.strftime("%Y-%m-%d %H:%M:%S UTC")
+    if stamp is None:
+        return {"timestamp": text}
+    from scribe_mcp.template_engine import Jinja2TemplateEngine
+
+    # .scribe/variables.json beats the engine clock in a direct write, so it
+    # must not be overridden here either.
+    custom = Jinja2TemplateEngine(
+        project_root=Path(project.get("root", "")),
+        project_name=project.get("name", ""),
+        security_mode="sandbox",
+    ).load_custom_variables()
+    pinned = {"utcnow": now.isoformat(), "date_utc": text}
+    return {"timestamp": text, **{k: v for k, v in pinned.items() if k not in custom}}
+
+
 def _derive_backup_family(
     *,
     doc_category: Optional[str],
@@ -532,6 +626,10 @@ async def _apply_doc_change_unlocked(
                     doc_logger.info("Auto-registered '%s' at %s", doc_name, doc_path)
                 else:
                     raise DocumentOperationError(f"DOC_NOT_FOUND: doc_name '{doc_name}' is not registered")
+        if refuses_other_path(doc_path):
+            raise DocumentOperationError(
+                "APPLY_RECEIPT_TARGET_DRIFT: the document is not the previewed file"
+            )
         await ensure_parent(doc_path, repo_root=repo_root)
 
         # Get original content and metadata
@@ -1001,7 +1099,8 @@ async def _apply_doc_change_unlocked(
         file_size_after = 0
         verification_passed = False
 
-        date_str = utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+        date_str = generated_at().strftime("%Y-%m-%d %H:%M:%S UTC")
+        stamp = current_generation_stamp()
         actor_id = "Scribe"
         explicit_actor = False
         if isinstance(metadata, dict):
@@ -1009,7 +1108,9 @@ async def _apply_doc_change_unlocked(
             if isinstance(metadata_actor, str) and metadata_actor.strip():
                 actor_id = metadata_actor.strip()
                 explicit_actor = True
-        if not explicit_actor:
+        if not explicit_actor and stamp and stamp.actor_id:
+            actor_id = stamp.actor_id
+        elif not explicit_actor:
             try:
                 from scribe_mcp import server as server_module
 
@@ -1020,6 +1121,8 @@ async def _apply_doc_change_unlocked(
                         actor_id = resolved_actor.strip()
             except Exception:
                 pass
+        if stamp and not explicit_actor:
+            stamp.actor_id = actor_id
         frontmatter_extra: Dict[str, Any] = {}
 
         # === AUTO-TRANSFORM HOOK (opt-in via frontmatter) ===
@@ -1686,9 +1789,10 @@ async def _render_content(
 
             # Add timestamp to metadata
             enhanced_metadata = metadata.copy() if metadata else {}
-            enhanced_metadata.update({
-                "timestamp": utcnow().strftime("%Y-%m-%d %H:%M:%S UTC"),
-            })
+            time_variables = template_time_variables(project)
+            enhanced_metadata["timestamp"] = time_variables.pop("timestamp")
+            for key, value in time_variables.items():
+                enhanced_metadata.setdefault(key, value)
 
             # Render template
             rendered = engine.render_template(
@@ -1721,9 +1825,8 @@ async def _render_content(
                     security_mode="sandbox",
                 )
                 enhanced_metadata = metadata.copy() if metadata else {}
-                enhanced_metadata.setdefault(
-                    "timestamp", utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
-                )
+                for key, value in template_time_variables(project).items():
+                    enhanced_metadata.setdefault(key, value)
                 rendered_inline = engine.render_string(
                     normalized,
                     metadata=enhanced_metadata,
