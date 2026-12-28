@@ -1,9 +1,11 @@
 # Release Surface
 
 Updated: **2026-12-27**
-Applies to: **v3.3.87 development candidate; default projection, integration and fleet acceptance pending**
+Applies to: **v3.3.88 development candidate; default projection, integration and fleet acceptance pending**
 
 ## Development candidate
+
+The 3.3.88 checkpoint adds the scheduler for the background queue. Control, durable and heavy work, and the projects within each lane, take turns by configured quantum and weight. Blocked work keeps its place, project limits and reserved slots are applied before every choice, and the starvation counter never reports a wait that did not happen, apart from the duration of one store read. A project with large jobs that its own limit blocks at every decision at which its lane could pay can still wait without end. The scheduler expects one instance per store, one clock shared with the store, leases longer than the handler, and claims that are not cancelled while in flight. No server path uses it yet, so runtime behavior is unchanged. Behavioral, truth, quality and security reviews passed at source level on SQLite; PostgreSQL, the worker and the service remain open.
 
 The 3.3.87 checkpoint adds the registered-project resolver. It selects a target by project key, then name and root, then unique name, then the session default, and only among roots the caller is authorized for. Missing, ambiguous and mismatched targets are refused without a write. No tool uses the resolver yet, so tool behavior is unchanged. Behavioral, truth, quality and security reviews passed at source level; wiring it into the tools remains open.
 
