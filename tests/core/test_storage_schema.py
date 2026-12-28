@@ -509,9 +509,11 @@ import os  # noqa: E402
 import re  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
+import time  # noqa: E402
 
 import scribe_mcp  # noqa: E402
 from scribe_mcp.storage.sqlite import compat_migrations  # noqa: E402
+from scribe_mcp.storage.sqlite import internals as sqlite_internals  # noqa: E402
 from scribe_mcp.storage.sqlite import migrations as sqlite_migrations  # noqa: E402
 from scribe_mcp.storage.sqlite import projects as sqlite_projects  # noqa: E402
 from scribe_mcp.storage.sqlite import telemetry_support  # noqa: E402
@@ -887,3 +889,131 @@ def test_sqlite_failed_column_add_is_not_recorded_as_a_completed_migration(
     _set_up_once(path)
     assert _schema_snapshot(path)[2] == _schema_snapshot(single)[2]
     assert "tags" in {column[1] for column in _schema_snapshot(path)[1]["scribe_projects"]}
+
+
+# SQLite refuses the switch to WAL without running the busy handler while another
+# connection holds the write lock, so busy_timeout alone does not cover it.
+
+
+def _write_locked(path: Path, journal_mode: str) -> sqlite3.Connection:
+    holder = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    holder.execute(f"PRAGMA journal_mode = {journal_mode}").fetchone()
+    holder.execute("CREATE TABLE held (value)")
+    holder.execute("BEGIN IMMEDIATE")
+    return holder
+
+
+def _watch_journal_switch(
+    monkeypatch: pytest.MonkeyPatch, *, error: Exception | None = None, refused=None
+) -> dict[str, int]:
+    """Count the switch attempts and closes of every connection opened from now."""
+    real_connect = sqlite3.connect
+    seen = {"attempts": 0, "closed": 0}
+
+    class _Connection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if not sql.startswith("PRAGMA journal_mode"):
+                return super().execute(sql, *args)
+            seen["attempts"] += 1
+            if error is not None:
+                raise error
+            try:
+                return super().execute(sql, *args)
+            except sqlite3.OperationalError:
+                if refused is not None:
+                    refused()
+                raise
+
+        def close(self):
+            seen["closed"] += 1
+            super().close()
+
+    monkeypatch.setattr(
+        sqlite3,
+        "connect",
+        lambda *a, **k: real_connect(*a, **{**k, "factory": _Connection}),
+    )
+    return seen
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_first_start_survives_a_refused_switch_to_wal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "switching.db"
+    holder = _write_locked(path, "DELETE")
+    refusals: list[bool] = []
+
+    def _release() -> None:
+        if not refusals:
+            holder.execute("COMMIT")
+        refusals.append(True)
+
+    _watch_journal_switch(monkeypatch, refused=_release)
+    try:
+        _set_up_once(path)
+    finally:
+        holder.close()
+
+    assert refusals == [True]
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_switch_to_wal_gives_up_on_a_lock_that_stays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "held.db"
+    holder = _write_locked(path, "DELETE")
+    monkeypatch.setattr(sqlite_internals, "SQLITE_TIMEOUT_SECONDS", 0.3)
+    seen = _watch_journal_switch(monkeypatch)
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            SQLiteInternals(path).connect()
+    finally:
+        elapsed = time.monotonic() - started
+        holder.close()
+
+    assert 0.3 <= elapsed < 5
+    assert 1 < seen["attempts"] < 100
+    assert seen["closed"] == 2  # the failed connection and the holder
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_switch_to_wal_raises_another_error_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _watch_journal_switch(monkeypatch, error=sqlite3.OperationalError("disk I/O error"))
+
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        SQLiteInternals(tmp_path / "broken.db").connect()
+
+    assert seen == {"attempts": 1, "closed": 1}
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+def test_sqlite_connect_to_a_wal_file_does_not_wait_for_its_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "wal.db"
+    holder = _write_locked(path, "WAL")
+    seen = _watch_journal_switch(monkeypatch)
+    sleeps: list[float] = []
+    monkeypatch.setattr(sqlite_internals.time, "sleep", sleeps.append)
+
+    try:
+        SQLiteInternals(path).connect().close()
+    finally:
+        holder.close()
+
+    assert seen["attempts"] == 1
+    assert sleeps == []
