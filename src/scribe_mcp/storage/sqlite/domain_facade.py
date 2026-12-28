@@ -196,14 +196,31 @@ class SQLiteDomainFacadeMixin:
         )
 
     async def set_session_project(
-        self, session_id: str, project_name: Optional[str]
-    ) -> None:
-        await session_ops.set_session_project(
+        self,
+        session_id: str,
+        project_key: str,
+        expected_generation: Optional[int] = None,
+    ) -> SessionBindingRecordV2:
+        return await session_ops.set_session_project(
             initialise_fn=self._initialise,
             write_lock=self._write_lock,
-            execute_fn=self._execute,
+            run_transaction_fn=self._internals._run_transaction,
             session_id=session_id,
-            project_name=project_name,
+            project_key=project_key,
+            expected_generation=expected_generation,
+        )
+
+    async def clear_session_project(
+        self,
+        session_id: str,
+        expected_generation: Optional[int] = None,
+    ) -> None:
+        await session_ops.clear_session_project(
+            initialise_fn=self._initialise,
+            write_lock=self._write_lock,
+            run_transaction_fn=self._internals._run_transaction,
+            session_id=session_id,
+            expected_generation=expected_generation,
         )
 
     async def get_session_project(self, session_id: str) -> Optional[SessionBindingRecordV2]:

@@ -16,6 +16,11 @@ from scribe_mcp.storage.models import SessionBindingRecordV2
 AsyncExecute = Callable[[str, tuple[Any, ...]], Awaitable[Any]]
 AsyncFetchOne = Callable[[str, tuple[Any, ...]], Awaitable[Any]]
 AsyncInitialise = Callable[[], Awaitable[None]]
+# Runs the function on one connection inside BEGIN IMMEDIATE; a raise rolls back.
+RunTransaction = Callable[[Callable[[sqlite3.Connection], Any]], Awaitable[Any]]
+
+# Milliseconds, so that two changes within one second differ in their time.
+_NOW = "strftime('%Y-%m-%d %H:%M:%f', 'now')"
 
 
 async def upsert_agent_session(
@@ -124,29 +129,167 @@ async def set_session_project(
     *,
     initialise_fn: AsyncInitialise,
     write_lock: Any,
-    execute_fn: AsyncExecute,
+    run_transaction_fn: RunTransaction,
     session_id: str,
-    project_name: Optional[str],
-) -> None:
+    project_key: str,
+    expected_generation: Optional[int],
+) -> SessionBindingRecordV2:
+    """Bind by project key; the contract is StorageBackend.set_session_project."""
     await initialise_fn()
-    async with write_lock:
-        try:
-            await execute_fn(
-                """
-                INSERT INTO session_projects (session_id, project_name, updated_at)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(session_id) DO UPDATE SET
-                    project_name = excluded.project_name,
-                    updated_at = CURRENT_TIMESTAMP;
+
+    def bind(conn: sqlite3.Connection) -> SessionBindingRecordV2:
+        current, generation = _current_binding(conn, session_id, expected_generation)
+        targets = conn.execute(
+            "SELECT name, repo_root FROM scribe_projects WHERE project_key = ? LIMIT 2;",
+            (project_key,),
+        ).fetchall()
+        if len(targets) != 1:
+            raise ConflictError("Cannot bind session: unknown project_key")
+        name, repo_root = targets[0]["name"], targets[0]["repo_root"]
+
+        # The key alone names the target. A stored older spelling of the name
+        # stays: the trigger reads a new name under an unchanged key as stale.
+        if (
+            current is not None
+            and current["binding_state"] == "resolved"
+            and current["project_key"] == project_key
+        ):
+            return _binding_record(session_id, current, repo_root)
+
+        # The table check rejects a key without its state before any trigger runs.
+        # Own parameters in both statements, never the values of a proposed insert.
+        if current is None:
+            conn.execute(
+                f"""
+                INSERT INTO session_projects
+                    (project_name, project_key, binding_state, binding_state_reason,
+                     updated_at, session_id)
+                VALUES (?, ?, 'resolved', NULL, {_NOW}, ?);
                 """,
-                (session_id, project_name),
+                (name, project_key, session_id),
             )
-        except sqlite3.IntegrityError as exc:
-            if "session_projects.session_id requires a live scribe_sessions row" in str(exc):
-                raise ConflictError(
-                    f"Cannot bind project for unknown session_id={session_id!r}"
-                ) from exc
-            raise
+        else:
+            conn.execute(
+                f"""
+                UPDATE session_projects
+                SET project_name = ?, project_key = ?, binding_state = 'resolved',
+                    binding_state_reason = NULL, updated_at = {_NOW}
+                WHERE session_id = ?;
+                """,
+                (name, project_key, session_id),
+            )
+
+        # The classifier triggers decide what is stored and own the generation.
+        stored = conn.execute(
+            """
+            SELECT b.project_name, b.project_key, b.binding_generation,
+                   b.binding_state, b.updated_at
+            FROM session_projects AS b
+            JOIN scribe_projects AS p
+              ON p.project_key = b.project_key AND p.name = b.project_name
+            WHERE b.session_id = ?;
+            """,
+            (session_id,),
+        ).fetchone()
+        if stored is None or (
+            stored["binding_state"],
+            stored["project_key"],
+            stored["project_name"],
+            stored["binding_generation"],
+        ) != ("resolved", project_key, name, generation + 1):
+            raise ConflictError("Cannot bind session: the requested project was not stored")
+        return _binding_record(session_id, stored, repo_root)
+
+    async with write_lock:
+        return await run_transaction_fn(bind)
+
+
+async def clear_session_project(
+    *,
+    initialise_fn: AsyncInitialise,
+    write_lock: Any,
+    run_transaction_fn: RunTransaction,
+    session_id: str,
+    expected_generation: Optional[int],
+) -> None:
+    """Leave a tombstone; the contract is StorageBackend.clear_session_project."""
+    await initialise_fn()
+    cleared = ("unresolved", "project_name_absent", None, None)
+
+    def identity(row: sqlite3.Row) -> tuple[Any, ...]:
+        return (
+            row["binding_state"],
+            row["binding_state_reason"],
+            row["project_key"],
+            row["project_name"],
+        )
+
+    def clear(conn: sqlite3.Connection) -> None:
+        current, generation = _current_binding(conn, session_id, expected_generation)
+        if current is None or identity(current) == cleared:
+            return
+        conn.execute(
+            f"""
+            UPDATE session_projects
+            SET project_name = NULL, project_key = NULL, binding_state = 'unresolved',
+                binding_state_reason = 'project_name_absent', updated_at = {_NOW}
+            WHERE session_id = ?;
+            """,
+            (session_id,),
+        )
+        stored = _read_binding(conn, session_id)
+        if (
+            stored is None
+            or identity(stored) != cleared
+            or stored["binding_generation"] != generation + 1
+        ):
+            raise ConflictError("Cannot clear session binding: the row was not cleared")
+
+    async with write_lock:
+        await run_transaction_fn(clear)
+
+
+def _read_binding(conn: sqlite3.Connection, session_id: str) -> Optional[sqlite3.Row]:
+    return conn.execute(
+        """
+        SELECT project_name, project_key, binding_generation, binding_state,
+               binding_state_reason, updated_at
+        FROM session_projects WHERE session_id = ?;
+        """,
+        (session_id,),
+    ).fetchone()
+
+
+def _current_binding(
+    conn: sqlite3.Connection, session_id: str, expected_generation: Optional[int]
+) -> tuple[Optional[sqlite3.Row], int]:
+    """The stored row and its generation (0 without a row), checked against the caller."""
+    session = conn.execute(
+        "SELECT 1 FROM scribe_sessions WHERE session_id = ?;", (session_id,)
+    ).fetchone()
+    if session is None:
+        raise ConflictError("Cannot change the project binding: unknown session_id")
+    current = _read_binding(conn, session_id)
+    generation = 0 if current is None else current["binding_generation"]
+    if expected_generation is not None and expected_generation != generation:
+        raise ConflictError("Cannot change the project binding: stale expected_generation")
+    return current, generation
+
+
+def _binding_record(
+    session_id: str, row: sqlite3.Row, repo_root: str
+) -> SessionBindingRecordV2:
+    updated_at = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00"))
+    if updated_at.tzinfo is None:
+        updated_at = updated_at.replace(tzinfo=timezone.utc)
+    return SessionBindingRecordV2(
+        caller_session_key_hash=hashlib.sha256(session_id.encode()).hexdigest(),
+        project_key=row["project_key"],
+        project_name=row["project_name"],
+        canonical_repo_root=repo_root,
+        binding_generation=row["binding_generation"],
+        updated_at=updated_at,
+    )
 
 
 async def get_session_project(
@@ -168,17 +311,7 @@ async def get_session_project(
     )
     if not row:
         return None
-    updated_at = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00"))
-    if updated_at.tzinfo is None:
-        updated_at = updated_at.replace(tzinfo=timezone.utc)
-    return SessionBindingRecordV2(
-        caller_session_key_hash=hashlib.sha256(session_id.encode()).hexdigest(),
-        project_key=row["project_key"],
-        project_name=row["project_name"],
-        canonical_repo_root=row["repo_root"],
-        binding_generation=row["binding_generation"],
-        updated_at=updated_at,
-    )
+    return _binding_record(session_id, row, row["repo_root"])
 
 
 async def get_session_by_transport(
