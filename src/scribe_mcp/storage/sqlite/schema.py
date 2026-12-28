@@ -15,12 +15,28 @@ MigrateAgentSessionsFn = Callable[[], Awaitable[None]]
 def _binding_classification_sql(
     row_ref: str,
     supplied_key_sql: str,
+    key_removed_sql: str,
 ) -> tuple[str, str, str]:
-    """Build SQLite expressions matching migration 007's C-05 classifier."""
+    """Build SQLite expressions matching the binding rule of migration 008.
+
+    A supplied key selects its project in any root when the name agrees. A key
+    taken off a row that keeps its name never leads to a name lookup. Without a
+    key the session's root and the name decide.
+    """
     session_exists = (
         f"EXISTS (SELECT 1 FROM scribe_sessions AS ss "
         f"WHERE ss.session_id = {row_ref}.session_id)"
     )
+    key_matches = (
+        "(SELECT COUNT(*) FROM scribe_projects AS p "
+        f"WHERE p.project_key = ({supplied_key_sql}))"
+    )
+    key_name_matches = (
+        "(SELECT COUNT(*) FROM scribe_projects AS p "
+        f"WHERE p.project_key = ({supplied_key_sql}) "
+        f"AND p.name = {row_ref}.project_name)"
+    )
+    blank_key = f"trim(({supplied_key_sql})) = ''"
     match_count = (
         "(SELECT COUNT(*) FROM scribe_projects AS p "
         "JOIN scribe_sessions AS ss ON ss.session_id = "
@@ -42,43 +58,55 @@ def _binding_classification_sql(
         "AND NULLIF(trim(p.project_key), '') IS NOT NULL LIMIT 1)"
     )
     resolvable = (
-        f"{row_ref}.project_name IS NOT NULL AND {session_exists} "
-        f"AND {match_count} = 1 AND {usable_key_count} = 1 "
-        f"AND (({supplied_key_sql}) IS NULL OR "
-        f"({supplied_key_sql}) = {canonical_key})"
+        f"{row_ref}.project_name IS NOT NULL AND NOT ({key_removed_sql}) "
+        f"AND {session_exists} AND CASE WHEN ({supplied_key_sql}) IS NULL "
+        f"THEN {match_count} = 1 AND {usable_key_count} = 1 "
+        f"ELSE NOT ({blank_key}) AND {key_matches} <= 1 "
+        f"AND {key_name_matches} = 1 END"
     )
-    project_key = f"CASE WHEN {resolvable} THEN {canonical_key} ELSE NULL END"
+    project_key = (
+        f"CASE WHEN {resolvable} "
+        f"THEN COALESCE(({supplied_key_sql}), {canonical_key}) ELSE NULL END"
+    )
     binding_state = f"CASE WHEN {resolvable} THEN 'resolved' ELSE 'unresolved' END"
     reason = (
         "CASE "
         f"WHEN {row_ref}.project_name IS NULL THEN 'project_name_absent' "
+        f"WHEN {key_removed_sql} THEN 'project_key_missing' "
         f"WHEN NOT {session_exists} THEN 'session_missing' "
+        f"WHEN ({supplied_key_sql}) IS NOT NULL THEN CASE "
+        f"WHEN {blank_key} THEN 'project_key_missing' "
+        f"WHEN {key_matches} > 1 THEN 'project_identity_ambiguous' "
+        f"WHEN {key_name_matches} <> 1 THEN 'project_key_mismatch' "
+        "ELSE NULL END "
         f"WHEN {match_count} = 0 THEN 'project_identity_zero_matches' "
         f"WHEN {match_count} > 1 THEN 'project_identity_ambiguous' "
         f"WHEN {usable_key_count} <> 1 THEN 'project_key_missing' "
-        f"WHEN ({supplied_key_sql}) IS NOT NULL "
-        f"AND ({supplied_key_sql}) <> {canonical_key} "
-        "THEN 'project_key_mismatch' ELSE NULL END"
+        "ELSE NULL END"
     )
     return project_key, binding_state, reason
 
 
-_INSERT_SUPPLIED_KEY = "NULLIF(trim(NEW.project_key), '')"
 (
     _INSERT_PROJECT_KEY,
     _INSERT_BINDING_STATE,
     _INSERT_BINDING_REASON,
-) = _binding_classification_sql("NEW", _INSERT_SUPPLIED_KEY)
+) = _binding_classification_sql("NEW", "NEW.project_key", "0")
+# An unchanged key under a changed name is the stored value of a name write.
 _UPDATE_SUPPLIED_KEY = (
     "CASE WHEN NEW.project_name IS NOT OLD.project_name "
     "AND NEW.project_key IS OLD.project_key "
-    "THEN NULL ELSE NULLIF(trim(NEW.project_key), '') END"
+    "THEN NULL ELSE NEW.project_key END"
+)
+_UPDATE_KEY_REMOVED = (
+    "OLD.project_key IS NOT NULL AND NEW.project_key IS NULL "
+    "AND NEW.project_name IS OLD.project_name"
 )
 (
     _UPDATE_PROJECT_KEY,
     _UPDATE_BINDING_STATE,
     _UPDATE_BINDING_REASON,
-) = _binding_classification_sql("NEW", _UPDATE_SUPPLIED_KEY)
+) = _binding_classification_sql("NEW", _UPDATE_SUPPLIED_KEY, _UPDATE_KEY_REMOVED)
 _UPDATE_BINDING_GENERATION = (
     "CASE WHEN OLD.binding_state IS NOT NULL AND NOT ("
     "OLD.project_key IS NULL AND OLD.binding_generation = 1 "
@@ -105,7 +133,7 @@ PROJECT_IDENTITY_TRIGGER_STATEMENTS = (
                 THEN project_name ELSE NULL END,
             project_key=NULL, binding_state='unresolved',
             binding_state_reason=CASE WHEN EXISTS (SELECT 1 FROM scribe_projects WHERE name=OLD.name)
-                THEN 'project_identity_zero_matches' ELSE 'project_name_absent' END
+                THEN 'project_key_missing' ELSE 'project_name_absent' END
         WHERE project_name=OLD.name AND (project_key=OLD.project_key OR (
             project_key IS NULL AND binding_state='unresolved'
             AND NOT EXISTS (SELECT 1 FROM scribe_projects WHERE name=OLD.name)));
@@ -316,10 +344,9 @@ def _upgrade_project_identity_connection(conn: sqlite3.Connection) -> None:
                 assigned.add(key)
             identities[row['id']] = (root, key)
         if 'project_key' in columns:
-            for row in conn.execute('SELECT sp.*, ss.repo_root FROM session_projects AS sp '
-                                    'LEFT JOIN scribe_sessions AS ss ON ss.session_id=sp.session_id'):
+            for row in conn.execute('SELECT project_name, project_key FROM session_projects'):
                 if row['project_key'] is not None and not any(
-                    p['name'] == row['project_name'] and identities[p['id']] == (row['repo_root'], row['project_key'])
+                    p['name'] == row['project_name'] and identities[p['id']][1] == row['project_key']
                     for p in parents
                 ):
                     raise RuntimeError('Inconsistent canonical session project key')
@@ -380,6 +407,8 @@ def _upgrade_project_identity_connection(conn: sqlite3.Connection) -> None:
                     'trg_session_projects_requires_session_update',
                     'trg_session_projects_classify_insert',
                     'trg_session_projects_classify_update',
+                    'trg_scribe_projects_cleanup_delete',
+                    'trg_scribe_projects_name_guard',
                 ):
                     conn.execute(f'DROP TRIGGER IF EXISTS {name}')
                 for statement in SESSION_TABLE_STATEMENTS[6:10]:
@@ -1175,17 +1204,17 @@ SESSION_PROJECTS_CREATE_BODY = _create_body_fingerprint(SESSION_TABLE_STATEMENTS
 _SESSION_CORE_BOUNDARY = SESSION_PROJECTS_CREATE_BODY.index(',foreignkey(session_id)')
 _SESSION_CORE_PREFIX = SESSION_PROJECTS_CREATE_BODY[:_SESSION_CORE_BOUNDARY] + ','
 _SESSION_CORE_SUFFIX = SESSION_PROJECTS_CREATE_BODY[_SESSION_CORE_BOUNDARY:]
-SESSION_PROJECTS_INSERT_TRIGGER_BODY = _trigger_body_fingerprint(
-    SESSION_TABLE_STATEMENTS[6]
+_SESSION_BINDING_TRIGGERS = (
+    ("trg_scribe_projects_cleanup_delete", PROJECT_IDENTITY_TRIGGER_STATEMENTS[0]),
+    ("trg_scribe_projects_name_guard", PROJECT_IDENTITY_TRIGGER_STATEMENTS[1]),
+    ("trg_session_projects_requires_session_insert", SESSION_TABLE_STATEMENTS[6]),
+    ("trg_session_projects_requires_session_update", SESSION_TABLE_STATEMENTS[7]),
+    ("trg_session_projects_classify_insert", SESSION_TABLE_STATEMENTS[8]),
+    ("trg_session_projects_classify_update", SESSION_TABLE_STATEMENTS[9]),
 )
-SESSION_PROJECTS_UPDATE_TRIGGER_BODY = _trigger_body_fingerprint(
-    SESSION_TABLE_STATEMENTS[7]
-)
-SESSION_PROJECTS_CLASSIFY_INSERT_TRIGGER_BODY = _trigger_body_fingerprint(
-    SESSION_TABLE_STATEMENTS[8]
-)
-SESSION_PROJECTS_CLASSIFY_UPDATE_TRIGGER_BODY = _trigger_body_fingerprint(
-    SESSION_TABLE_STATEMENTS[9]
+SESSION_BINDING_TRIGGERS_PREDICATE = " AND ".join(
+    f"{_trigger_body_expression(name)} = {_sql_literal(_trigger_body_fingerprint(statement))}"
+    for name, statement in _SESSION_BINDING_TRIGGERS
 )
 SESSION_PROJECTS_CANONICAL_PREDICATE = " AND ".join(
     (
@@ -1204,27 +1233,7 @@ SESSION_PROJECTS_CANONICAL_PREDICATE = " AND ".join(
         "WHERE \"table\" = 'scribe_sessions' AND \"from\" = 'session_id' "
         "AND \"to\" = 'session_id' AND on_delete = 'CASCADE') = 1",
         "(SELECT COUNT(*) FROM pragma_foreign_key_list('session_projects')) = 1",
-        *(
-            f"{_trigger_body_expression(name)} = {_sql_literal(_trigger_body_fingerprint(statement))}"
-            for name, statement in zip(
-                ('trg_scribe_projects_cleanup_delete', 'trg_scribe_projects_name_guard'),
-                PROJECT_IDENTITY_TRIGGER_STATEMENTS,
-            )
-        ),
-        "(SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' "
-        "AND tbl_name = 'session_projects' AND name IN ("
-        "'trg_session_projects_requires_session_insert', "
-        "'trg_session_projects_requires_session_update', "
-        "'trg_session_projects_classify_insert', "
-        "'trg_session_projects_classify_update')) = 4",
-        f"{_trigger_body_expression('trg_session_projects_requires_session_insert')} = "
-        f"{_sql_literal(SESSION_PROJECTS_INSERT_TRIGGER_BODY)}",
-        f"{_trigger_body_expression('trg_session_projects_requires_session_update')} = "
-        f"{_sql_literal(SESSION_PROJECTS_UPDATE_TRIGGER_BODY)}",
-        f"{_trigger_body_expression('trg_session_projects_classify_insert')} = "
-        f"{_sql_literal(SESSION_PROJECTS_CLASSIFY_INSERT_TRIGGER_BODY)}",
-        f"{_trigger_body_expression('trg_session_projects_classify_update')} = "
-        f"{_sql_literal(SESSION_PROJECTS_CLASSIFY_UPDATE_TRIGGER_BODY)}",
+        SESSION_BINDING_TRIGGERS_PREDICATE,
     )
 )
 
@@ -1341,8 +1350,12 @@ async def _execute_rebuild(
                     ) from rollback_exc
                 raise
 
-        with write_gate:
-            run_with_connection(_apply)
+        def _attempt() -> None:
+            with write_gate:
+                run_with_connection(_apply)
+
+        # A failed attempt is rolled back whole, so a locked database is retried.
+        internals._with_lock_retry(_attempt, query="SQLite schema rebuild", is_write=True)
 
     await asyncio.to_thread(_run)
 
@@ -1617,6 +1630,80 @@ async def create_apply_preview_receipt_tables(execute_many_fn: ExecuteManyFn) ->
     await execute_many_fn(APPLY_PREVIEW_RECEIPT_TABLE_STATEMENTS)
 async def create_background_receipt_tables(execute_many_fn: ExecuteManyFn) -> None:
     await execute_many_fn(BACKGROUND_RECEIPT_TABLE_STATEMENTS)
+# A keyless row that carries no reason has never been classified.
+_NEVER_CLASSIFIED = (
+    "project_key IS NULL AND binding_state IS 'unresolved' "
+    "AND trim(COALESCE(binding_state_reason, '')) = ''"
+)
+_BAD_GENERATION = "binding_generation IS NULL OR binding_generation < 1"
+_USABLE_GENERATION = f"CASE WHEN {_BAD_GENERATION} THEN 1 ELSE binding_generation END"
+# Rows the sweep may not resolve: keyless ones that were classified before, and
+# unresolved ones that carry a reason although a key is still in them.
+_REPAIR_WITHOUT_LOOKUP = (
+    f"(project_key IS NULL AND NOT ({_NEVER_CLASSIFIED}) "
+    f"AND ({_BAD_GENERATION} OR binding_state IS NOT 'unresolved')) "
+    "OR (project_key IS NOT NULL AND binding_state IS NOT 'resolved' "
+    "AND trim(COALESCE(binding_state_reason, '')) <> '')"
+)
+_KEPT_REASON = (
+    "CASE WHEN project_name IS NULL THEN 'project_name_absent' "
+    "ELSE COALESCE(NULLIF(trim(binding_state_reason), ''), 'project_key_missing') END"
+)
+_BINDING_REPAIR_STATEMENTS = (
+    # Repaired under the guard, so the update trigger can neither look the name
+    # up nor resolve the row through a leftover key.
+    f"""
+    INSERT OR REPLACE INTO scribe_binding_classification_guard (session_id)
+    SELECT session_id FROM session_projects WHERE {_REPAIR_WITHOUT_LOOKUP};
+    """,
+    f"""
+    UPDATE session_projects
+    SET project_key = NULL,
+        binding_generation = CASE
+            WHEN {_BAD_GENERATION} THEN 1
+            WHEN project_key IS NOT NULL
+                OR binding_state IS NOT 'unresolved'
+                OR binding_state_reason IS NOT {_KEPT_REASON}
+            THEN binding_generation + 1
+            ELSE binding_generation
+        END,
+        binding_state = 'unresolved',
+        binding_state_reason = {_KEPT_REASON}
+    WHERE {_REPAIR_WITHOUT_LOOKUP};
+    """,
+    "DELETE FROM scribe_binding_classification_guard;",
+    # The writes below only have to pass the table CHECK; the update trigger
+    # decides what is stored. Never classified: one lookup by name.
+    f"""
+    UPDATE session_projects
+    SET binding_generation = {_USABLE_GENERATION},
+        binding_state_reason = 'unclassified'
+    WHERE {_NEVER_CLASSIFIED};
+    """,
+    # Keyed rows that are malformed or whose key no longer selects one project
+    # of the stored name. A blank key is a removed key.
+    f"""
+    UPDATE session_projects
+    SET project_key = CASE WHEN trim(project_key) = '' THEN NULL ELSE project_key END,
+        binding_generation = {_USABLE_GENERATION},
+        binding_state = CASE WHEN trim(project_key) = '' THEN 'unresolved' ELSE 'resolved' END,
+        binding_state_reason = CASE WHEN trim(project_key) = '' THEN 'unclassified' END
+    WHERE project_key IS NOT NULL AND (
+        {_BAD_GENERATION}
+        OR binding_state IS NOT 'resolved'
+        OR binding_state_reason IS NOT NULL
+        OR trim(project_key) = ''
+        OR project_name IS NULL
+        OR (SELECT COUNT(*) FROM scribe_projects AS p
+            WHERE p.project_key = session_projects.project_key) <> 1
+        OR NOT EXISTS (SELECT 1 FROM scribe_projects AS p
+            WHERE p.project_key = session_projects.project_key
+              AND p.name = session_projects.project_name)
+    );
+    """,
+)
+
+
 async def ensure_reliability_schema(
     execute_fn: ExecuteFn,
     execute_many_fn: ExecuteManyFn,
@@ -1635,160 +1722,29 @@ async def ensure_reliability_schema(
             if "duplicate column" not in str(exc).lower():
                 raise
 
-    await execute_fn(
-        """
-        UPDATE session_projects
-        SET
-            project_key = CASE
-                WHEN project_name IS NOT NULL
-                 AND EXISTS (
-                    SELECT 1 FROM scribe_sessions AS ss
-                    WHERE ss.session_id = session_projects.session_id
-                 )
-                 AND (
-                    SELECT COUNT(*) FROM scribe_projects AS p
-                    JOIN scribe_sessions AS ss
-                      ON ss.session_id = session_projects.session_id
-                    WHERE p.repo_root = ss.repo_root
-                      AND p.name = session_projects.project_name
-                 ) = 1
-                 AND (
-                    SELECT COUNT(*) FROM scribe_projects AS p
-                    JOIN scribe_sessions AS ss
-                      ON ss.session_id = session_projects.session_id
-                    WHERE p.repo_root = ss.repo_root
-                      AND p.name = session_projects.project_name
-                      AND NULLIF(trim(p.project_key), '') IS NOT NULL
-                 ) = 1
-                THEN (
-                    SELECT p.project_key FROM scribe_projects AS p
-                    JOIN scribe_sessions AS ss
-                      ON ss.session_id = session_projects.session_id
-                    WHERE p.repo_root = ss.repo_root
-                      AND p.name = session_projects.project_name
-                    LIMIT 1
-                )
-                ELSE NULL
-            END,
-            binding_generation = CASE
-                WHEN binding_generation IS NULL OR binding_generation < 1 THEN 1
-                ELSE binding_generation
-            END,
-            binding_state = CASE
-                WHEN project_name IS NOT NULL
-                 AND (
-                    SELECT COUNT(*) FROM scribe_projects AS p
-                    JOIN scribe_sessions AS ss
-                      ON ss.session_id = session_projects.session_id
-                    WHERE p.repo_root = ss.repo_root
-                      AND p.name = session_projects.project_name
-                      AND NULLIF(trim(p.project_key), '') IS NOT NULL
-                 ) = 1
-                 AND (
-                    SELECT COUNT(*) FROM scribe_projects AS p
-                    JOIN scribe_sessions AS ss
-                      ON ss.session_id = session_projects.session_id
-                    WHERE p.repo_root = ss.repo_root
-                      AND p.name = session_projects.project_name
-                 ) = 1
-                THEN 'resolved'
-                ELSE 'unresolved'
-            END,
-            binding_state_reason = CASE
-                WHEN project_name IS NULL THEN 'project_name_absent'
-                WHEN NOT EXISTS (
-                    SELECT 1 FROM scribe_sessions AS ss
-                    WHERE ss.session_id = session_projects.session_id
-                ) THEN 'session_missing'
-                WHEN (
-                    SELECT COUNT(*) FROM scribe_projects AS p
-                    JOIN scribe_sessions AS ss
-                      ON ss.session_id = session_projects.session_id
-                    WHERE p.repo_root = ss.repo_root
-                      AND p.name = session_projects.project_name
-                ) = 0 THEN 'project_identity_zero_matches'
-                WHEN (
-                    SELECT COUNT(*) FROM scribe_projects AS p
-                    JOIN scribe_sessions AS ss
-                      ON ss.session_id = session_projects.session_id
-                    WHERE p.repo_root = ss.repo_root
-                      AND p.name = session_projects.project_name
-                ) > 1 THEN 'project_identity_ambiguous'
-                WHEN (
-                    SELECT COUNT(*) FROM scribe_projects AS p
-                    JOIN scribe_sessions AS ss
-                      ON ss.session_id = session_projects.session_id
-                    WHERE p.repo_root = ss.repo_root
-                      AND p.name = session_projects.project_name
-                      AND NULLIF(trim(p.project_key), '') IS NOT NULL
-                ) <> 1 THEN 'project_key_missing'
-                ELSE NULL
-            END
-        WHERE binding_generation IS NULL
-           OR binding_generation < 1
-           OR binding_state IS NULL
-           OR binding_state NOT IN ('resolved', 'unresolved')
-           OR (
-                binding_state = 'resolved'
-                AND (
-                    trim(COALESCE(project_key, '')) = ''
-                    OR binding_state_reason IS NOT NULL
-                )
-           )
-           OR (
-                binding_state = 'unresolved'
-                AND (
-                    project_key IS NOT NULL
-                    OR trim(COALESCE(binding_state_reason, '')) = ''
-                )
-           )
-           OR (
-                binding_state = 'resolved'
-                AND (
-                    project_name IS NULL
-                    OR NOT EXISTS (
-                        SELECT 1 FROM scribe_sessions AS ss
-                        WHERE ss.session_id = session_projects.session_id
-                    )
-                    OR (
-                        SELECT COUNT(*) FROM scribe_projects AS p
-                        JOIN scribe_sessions AS ss
-                          ON ss.session_id = session_projects.session_id
-                        WHERE p.repo_root = ss.repo_root
-                          AND p.name = session_projects.project_name
-                    ) <> 1
-                    OR (
-                        SELECT COUNT(*) FROM scribe_projects AS p
-                        JOIN scribe_sessions AS ss
-                          ON ss.session_id = session_projects.session_id
-                        WHERE p.repo_root = ss.repo_root
-                          AND p.name = session_projects.project_name
-                          AND NULLIF(trim(p.project_key), '') IS NOT NULL
-                    ) <> 1
-                    OR project_key IS NOT (
-                        SELECT p.project_key FROM scribe_projects AS p
-                        JOIN scribe_sessions AS ss
-                          ON ss.session_id = session_projects.session_id
-                        WHERE p.repo_root = ss.repo_root
-                          AND p.name = session_projects.project_name
-                        LIMIT 1
-                    )
-                )
-           );
-        """,
-        (),
+    stale_triggers = await _table_requires_rebuild(
+        execute_many_fn,
+        "session_projects",
+        SESSION_BINDING_TRIGGERS_PREDICATE,
     )
     await create_background_receipt_tables(execute_many_fn)
-    await execute_many_fn(
+    # One transaction: CREATE TRIGGER IF NOT EXISTS keeps an older body, and the
+    # repair must run under the current rule.
+    await _execute_rebuild(
+        execute_many_fn,
         [
             SESSION_TABLE_STATEMENTS[5],
-            SESSION_TABLE_STATEMENTS[6],
-            SESSION_TABLE_STATEMENTS[7],
-            SESSION_TABLE_STATEMENTS[8],
-            SESSION_TABLE_STATEMENTS[9],
-            *BACKGROUND_RECEIPT_INDEX_STATEMENTS,
-        ]
+            *(
+                f"DROP TRIGGER IF EXISTS {name};"
+                for name, _ in _SESSION_BINDING_TRIGGERS
+                if stale_triggers
+            ),
+            *SESSION_TABLE_STATEMENTS[6:10],
+            *PROJECT_IDENTITY_TRIGGER_STATEMENTS,
+            *_BINDING_REPAIR_STATEMENTS,
+        ],
     )
+    await execute_many_fn(list(BACKGROUND_RECEIPT_INDEX_STATEMENTS))
     if await _table_requires_rebuild(
         execute_many_fn,
         "session_projects",
