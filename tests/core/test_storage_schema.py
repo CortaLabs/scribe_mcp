@@ -811,7 +811,7 @@ def test_sqlite_identity_fresh_same_label_journey(tmp_path: Path, test_agent: st
             assert a.project_key != b.project_key and a.id != b.id
             for session, root, record in (('s-a', roots['repo-a'], a), ('s-b', roots['repo-b'], b)):
                 await storage.upsert_session(session_id=session, repo_root=root, agent_id=test_agent)
-                await storage.set_session_project(session, 'shared')
+                await storage.set_session_project(session, record.project_key)
                 binding = await storage.get_session_project(session)
                 assert binding.project_key == record.project_key
                 assert binding.canonical_repo_root == root
@@ -892,7 +892,7 @@ def test_sqlite_identity_raw_delete_cleanup_and_sibling_isolation(
             if sibling_remains:
                 sibling = await _sqlite_identity_add_sibling(storage, roots)
                 await storage.upsert_session(session_id='s-b', repo_root=roots['repo-b'])
-                await storage.set_session_project('s-b', 'shared')
+                await storage.set_session_project('s-b', sibling.project_key)
                 with storage._connect() as conn:
                     conn.execute("INSERT INTO scribe_entries(id,project_id,ts,ts_iso,emoji,message,raw_line,sha256) "
                                  "VALUES('sibling-entry',?,'ts','iso','x','B bytes','B raw','B hash')", (sibling.id,))
@@ -1531,11 +1531,11 @@ def test_sqlite_identity_selection_never_repoints(
         try:
             await storage.setup()
             manager._backend_ready = True
-            await storage.upsert_project(name='local', repo_root=roots['repo-a'],
+            local = await storage.upsert_project(name='local', repo_root=roots['repo-a'],
                                           progress_log_path=str(Path(roots['repo-a']) / 'PROGRESS_LOG.md'))
             foreign = await _sqlite_identity_add_sibling(storage, roots)
             await storage.upsert_session(session_id='reader-a', repo_root=roots['repo-a'], agent_id=test_agent)
-            await storage.set_session_project('reader-a', 'local')
+            await storage.set_session_project('reader-a', local.project_key)
             if selection != 'recents-only':
                 await storage.set_agent_project(test_agent, 'shared', expected_version=None, updated_by=test_agent,
                                                 session_id='reader-a' if selection == 'attributable' else '')
@@ -1616,7 +1616,7 @@ def test_sqlite_identity_legitimate_reader_still_resolves(
             manager._backend_ready = True
             record = await storage.upsert_project(name='shared', repo_root=str(root), progress_log_path=str(log))
             await storage.upsert_session(session_id='reader-b', repo_root=str(root), agent_id=test_agent)
-            await storage.set_session_project('reader-b', 'shared')
+            await storage.set_session_project('reader-b', record.project_key)
             await storage.set_agent_project(test_agent, 'shared', expected_version=None,
                                             updated_by=test_agent, session_id='reader-b')
             context = await _sqlite_identity_reader_context(router, storage, str(root), 'reader-b', test_agent, 'shared')
@@ -1746,14 +1746,16 @@ def test_sqlite_identity_real_runtime_targeting_preserves_defaults(
             for name, root in (('shared', root_a), ('explicit', root_a), ('foreign', root_b), ('shared', root_b)):
                 log = root / f'{name}.md'
                 log.write_text(f'{root.name}/{name}:preserved\n')
-                await storage.upsert_project(name=name, repo_root=str(root), progress_log_path=str(log))
+                record = await storage.upsert_project(name=name, repo_root=str(root), progress_log_path=str(log))
+                if (name, root) == ('shared', root_a):
+                    shared_a = record
             transport = f'identity-runtime::actor={test_agent}'
             await storage.upsert_session(session_id='runtime-a', transport_session_id=transport,
                                           repo_root=str(root_a), agent_id=test_agent, mode='project')
             await storage.upsert_agent_session(
                 agent_id=test_agent, session_id='runtime-a', metadata={},
             )
-            await storage.set_session_project('runtime-a', 'shared')
+            await storage.set_session_project('runtime-a', shared_a.project_key)
             await storage.set_agent_project(test_agent, 'shared', expected_version=None,
                                             updated_by=test_agent, session_id='runtime-a')
             before = _sqlite_identity_snapshot(path)
@@ -2861,7 +2863,12 @@ def test_sqlite_binding_second_start_updates_no_binding_row(tmp_path: Path) -> N
     )
     conn.close()
     _binding_setup(path)
-    assert _binding_connect(path).execute("SELECT session_id FROM binding_updates").fetchall() == []
+    conn = _binding_connect(path)
+    assert conn.execute("SELECT session_id FROM binding_updates").fetchall() == []
+    # A rebuild of session_projects would drop the log and observe nothing.
+    assert conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'binding_update_log'"
+    ).fetchone()[0] == 1
 
 
 @pytest.mark.core
@@ -3569,3 +3576,745 @@ def test_sqlite_docs_json_addition_is_logged_only_by_the_process_that_made_it(
         _run_docs_json(path)
 
     assert ("Successfully added docs_json" in caplog.text) is not added_elsewhere
+
+
+# ---------------------------------------------------------------------------
+# Session project binding on SQLite: set, get, clear
+# ---------------------------------------------------------------------------
+
+from contextlib import asynccontextmanager  # noqa: E402
+from unittest.mock import AsyncMock  # noqa: E402
+
+from scribe_mcp.storage.base import ConflictError  # noqa: E402
+from scribe_mcp.storage.models import SessionBindingRecordV2  # noqa: E402
+
+_PAST = "2000-01-01 00:00:00"
+_LOGGED = ("session_projects", "scribe_sessions", "scribe_projects")
+
+
+class _Keyed:
+    """A real SQLite file with one session, three projects and a log of writes."""
+
+    def __init__(self, storage, path, agent, alpha, beta, twin):
+        self.storage, self.path, self.agent = storage, path, agent
+        self.alpha, self.beta = alpha, beta  # both in the session's root
+        self.twin = twin  # alpha's name, another root
+        self.sid = "sqlite_binding_caller"
+
+    async def add_session(self, session_id, repo_root=None):
+        await self.storage.upsert_session(
+            session_id=session_id, agent_id=self.agent,
+            repo_root=repo_root or self.alpha.repo_root, mode="project")
+        return session_id
+
+    def sql(self, statement, *params):
+        conn = _binding_connect(self.path)
+        try:
+            return [dict(row) for row in conn.execute(statement, params).fetchall()]
+        finally:
+            conn.close()
+
+    def row(self, session_id=None):
+        rows = self.sql(
+            "SELECT rowid AS rowid, * FROM session_projects WHERE session_id = ?",
+            session_id or self.sid)
+        return rows[0] if rows else None
+
+    def backdate(self, session_id=None):
+        """A fixed old time, so that any later change of it is visible."""
+        self.sql("UPDATE session_projects SET updated_at = ? WHERE session_id = ?",
+                 _PAST, session_id or self.sid)
+
+    def writes(self):
+        return [(row["name"], row["op"]) for row in self.sql("SELECT name, op FROM binding_writes")]
+
+    def forget_writes(self):
+        self.sql("DELETE FROM binding_writes")
+
+    def snapshot(self, skip=()):
+        """All rows of all tables. The write log also exposes same-value writes."""
+        tables = self.sql(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        return {
+            table["name"]: sorted(repr(row) for row in self.sql(f'SELECT * FROM "{table["name"]}"'))
+            for table in tables if table["name"] not in skip
+        }
+
+    async def assert_refused(self, call, session_id=None):
+        """The call raises ConflictError, changes nothing and keeps the id private."""
+        before = self.snapshot()
+        with pytest.raises(ConflictError) as refused:
+            await call
+        assert (session_id or self.sid) not in str(refused.value)
+        assert self.snapshot() == before
+
+    async def assert_writes_nothing(self, call):
+        before = self.snapshot()
+        result = await call
+        assert self.snapshot() == before
+        return result
+
+    @asynccontextmanager
+    async def fault(self, assignments):
+        """Change the row right after the classifier has finished with it.
+
+        The classifier ends by deleting its guard row, so this runs after it,
+        inside the writer's own transaction.
+        """
+        self.sql(
+            "CREATE TRIGGER test_binding_fault AFTER DELETE ON scribe_binding_classification_guard "
+            "BEGIN "
+            "INSERT INTO scribe_binding_classification_guard VALUES (OLD.session_id); "
+            f"UPDATE session_projects SET {assignments} WHERE session_id = OLD.session_id; "
+            "DELETE FROM scribe_binding_classification_guard WHERE session_id = OLD.session_id; "
+            "END")
+        try:
+            yield
+        finally:
+            self.sql("DROP TRIGGER test_binding_fault")
+
+    @asynccontextmanager
+    async def without_trigger(self, name):
+        definition = self.sql("SELECT sql FROM sqlite_master WHERE name = ?", name)[0]["sql"]
+        self.sql(f'DROP TRIGGER "{name}"')
+        try:
+            yield
+        finally:
+            self.sql(definition)
+
+
+@asynccontextmanager
+async def _keyed(tmp_path: Path, agent: str):
+    path = tmp_path / "keyed.db"
+    storage = SQLiteStorage(path)
+    try:
+        await storage.setup()
+        projects = []
+        for root, name in (("root_a", "alpha"), ("root_a", "beta"), ("root_b", "alpha")):
+            directory = tmp_path / root
+            directory.mkdir(exist_ok=True)
+            projects.append(await storage.upsert_project(
+                name=name, repo_root=str(directory),
+                progress_log_path=str(directory / f"{name}.md")))
+        context = _Keyed(storage, path, agent, *projects)
+        await context.add_session(context.sid)
+        context.sql("CREATE TABLE binding_writes (name TEXT, op TEXT)")
+        for table in _LOGGED:
+            for op in ("INSERT", "UPDATE", "DELETE"):
+                context.sql(
+                    f"CREATE TRIGGER log_{table}_{op} AFTER {op} ON {table} "
+                    f"BEGIN INSERT INTO binding_writes VALUES ('{table}', '{op}'); END")
+        yield context
+    finally:
+        await storage.close()
+
+
+def _assert_tombstone(row, generation):
+    assert (row["project_name"], row["project_key"]) == (None, None)
+    assert (row["binding_state"], row["binding_state_reason"]) == ("unresolved", "project_name_absent")
+    assert row["binding_generation"] == generation
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+async def test_sqlite_keyed_first_bind_noop_and_change(tmp_path: Path, test_agent: str) -> None:
+    async with _keyed(tmp_path, test_agent) as bound:
+        store, sid = bound.storage, bound.sid
+
+        first = await store.set_session_project(sid, bound.alpha.project_key)
+        assert first == SessionBindingRecordV2(
+            caller_session_key_hash=hashlib.sha256(sid.encode()).hexdigest(),
+            project_key=bound.alpha.project_key,
+            project_name="alpha",
+            canonical_repo_root=bound.alpha.repo_root,
+            binding_generation=1,
+            updated_at=first.updated_at,
+        )
+        assert first.updated_at.tzinfo is not None
+        assert await store.get_session_project(sid) == first
+
+        bound.backdate()
+        aged = await store.get_session_project(sid)
+        for expected in (None, 1):
+            assert await bound.assert_writes_nothing(
+                store.set_session_project(sid, bound.alpha.project_key, expected)) == aged
+
+        changed = await store.set_session_project(sid, bound.beta.project_key, 1)
+        assert (changed.project_key, changed.project_name, changed.binding_generation) == (
+            bound.beta.project_key, "beta", 2)
+        assert changed.updated_at > aged.updated_at
+        assert await store.get_session_project(sid) == changed
+
+        # Same agent, another session: isolated by session id, and expectation 0 binds first.
+        sibling = await bound.add_session("sqlite_binding_sibling")
+        other = await store.set_session_project(sibling, bound.alpha.project_key, 0)
+        assert other.binding_generation == 1
+        assert await store.get_session_project(sid) == changed
+        assert await store.get_session_project(sibling) == other
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+async def test_sqlite_keyed_expectation_is_checked_before_writes_and_noops(
+    tmp_path: Path, test_agent: str
+) -> None:
+    async with _keyed(tmp_path, test_agent) as bound:
+        store, sid = bound.storage, bound.sid
+
+        for expected in (1, -1):
+            await bound.assert_refused(store.set_session_project(sid, bound.alpha.project_key, expected))
+            await bound.assert_refused(store.clear_session_project(sid, expected))
+        for expected in (None, 0):
+            assert await bound.assert_writes_nothing(store.clear_session_project(sid, expected)) is None
+
+        await store.set_session_project(sid, bound.alpha.project_key)
+        for expected in (0, -1, 2):
+            # The same target would be a no-op, the other one a write.
+            for target in (bound.alpha, bound.beta):
+                await bound.assert_refused(store.set_session_project(sid, target.project_key, expected))
+            await bound.assert_refused(store.clear_session_project(sid, expected))
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+async def test_sqlite_keyed_recreated_session_starts_again(tmp_path: Path, test_agent: str) -> None:
+    """A raw deletion restarts at 1: a later expectation from before it is refused."""
+    async with _keyed(tmp_path, test_agent) as bound:
+        store, sid = bound.storage, bound.sid
+        await store.set_session_project(sid, bound.alpha.project_key)
+        await store.set_session_project(sid, bound.beta.project_key, 1)
+
+        bound.sql("DELETE FROM scribe_sessions WHERE session_id = ?", sid)
+        assert bound.row() is None
+        await bound.add_session(sid)
+        assert (await store.set_session_project(sid, bound.alpha.project_key)).binding_generation == 1
+
+        await bound.assert_refused(store.set_session_project(sid, bound.beta.project_key, 2))
+        await bound.assert_refused(store.clear_session_project(sid, 2))
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+async def test_sqlite_keyed_clear_keeps_tombstone_and_touches_nothing_else(
+    tmp_path: Path, test_agent: str
+) -> None:
+    async with _keyed(tmp_path, test_agent) as bound:
+        store, sid = bound.storage, bound.sid
+        sibling = await bound.add_session("sqlite_binding_sibling")
+        await store.set_session_project(sibling, bound.alpha.project_key)
+        await store.set_session_project(sid, bound.alpha.project_key)
+        bound.backdate()
+        sibling_row, rowid = bound.row(sibling), bound.row()["rowid"]
+
+        # A change of target and a clear update this session's row and nothing else.
+        others = bound.snapshot(skip=("session_projects", "binding_writes"))
+        bound.forget_writes()
+        await store.set_session_project(sid, bound.beta.project_key)
+        assert set(bound.writes()) == {("session_projects", "UPDATE")}
+        bound.backdate()
+        bound.forget_writes()
+        assert await store.clear_session_project(sid, 2) is None
+        assert set(bound.writes()) == {("session_projects", "UPDATE")}
+
+        tombstone = bound.row()
+        _assert_tombstone(tombstone, 3)
+        assert tombstone["rowid"] == rowid
+        assert tombstone["updated_at"] > _PAST
+        assert await store.get_session_project(sid) is None
+        assert bound.row(sibling) == sibling_row
+        assert bound.snapshot(skip=("session_projects", "binding_writes")) == others
+
+        bound.backdate()
+        for expected in (None, 3):
+            assert await bound.assert_writes_nothing(store.clear_session_project(sid, expected)) is None
+        for expected in (0, 2, -1):
+            await bound.assert_refused(store.clear_session_project(sid, expected))
+        for expected in (0, 2):
+            await bound.assert_refused(store.set_session_project(sid, bound.alpha.project_key, expected))
+
+        rebound = await store.set_session_project(sid, bound.alpha.project_key, 3)
+        assert rebound.binding_generation == 4
+        await bound.assert_refused(store.clear_session_project(sid, 1))
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+async def test_sqlite_keyed_clear_without_expectation_clears_a_live_binding(
+    tmp_path: Path, test_agent: str
+) -> None:
+    async with _keyed(tmp_path, test_agent) as bound:
+        await bound.storage.set_session_project(bound.sid, bound.alpha.project_key)
+
+        assert await bound.storage.clear_session_project(bound.sid) is None
+
+        _assert_tombstone(bound.row(), 2)
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+async def test_sqlite_keyed_unresolved_row_counts_for_the_expectation(
+    tmp_path: Path, test_agent: str
+) -> None:
+    async with _keyed(tmp_path, test_agent) as bound:
+        store, sid = bound.storage, bound.sid
+        insert = "INSERT INTO session_projects (session_id, project_name) VALUES (?, 'missing')"
+        bound.sql(insert, sid)
+        assert await store.get_session_project(sid) is None
+        await bound.assert_refused(store.set_session_project(sid, bound.alpha.project_key, 0))
+        await bound.assert_refused(store.clear_session_project(sid, 0))
+
+        assert await store.clear_session_project(sid, 1) is None
+        _assert_tombstone(bound.row(), 2)
+
+        other = await bound.add_session("sqlite_binding_unresolved")
+        bound.sql(insert, other)
+        record = await store.set_session_project(other, bound.alpha.project_key, 1)
+        assert record.binding_generation == 2
+
+        # No name, but another reason: not yet the tombstone, so it is normalized once.
+        nameless = await bound.add_session("sqlite_binding_nameless")
+        bound.sql(
+            "INSERT INTO session_projects (session_id, project_name) VALUES (?, NULL)", nameless)
+        async with bound.fault("binding_state_reason = 'written'"):
+            bound.sql("UPDATE session_projects SET updated_at = updated_at WHERE session_id = ?", nameless)
+        generation = bound.row(nameless)["binding_generation"]
+        assert bound.row(nameless)["binding_state_reason"] == "written"
+        assert await store.clear_session_project(nameless) is None
+        _assert_tombstone(bound.row(nameless), generation + 1)
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+async def test_sqlite_keyed_key_selects_same_named_project_after_root_change(
+    tmp_path: Path, test_agent: str
+) -> None:
+    async with _keyed(tmp_path, test_agent) as bound:
+        store, sid = bound.storage, bound.sid
+        await store.set_session_project(sid, bound.alpha.project_key)
+        await bound.add_session(sid, repo_root=bound.twin.repo_root)
+
+        record = await store.set_session_project(sid, bound.twin.project_key, 1)
+
+        assert (record.project_key, record.project_name, record.canonical_repo_root) == (
+            bound.twin.project_key, "alpha", bound.twin.repo_root)
+        assert record.binding_generation == 2
+        assert await store.get_session_project(sid) == record
+
+        # The key also selects a project outside the session's root.
+        back = await store.set_session_project(sid, bound.alpha.project_key, 2)
+        assert (back.canonical_repo_root, back.binding_generation) == (bound.alpha.repo_root, 3)
+        assert await store.get_session_project(sid) == back
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elsewhere", [False, True], ids=["same_root", "other_root"])
+async def test_sqlite_keyed_new_spelling_of_the_project_is_the_same_target(
+    tmp_path: Path, test_agent: str, elsewhere: bool
+) -> None:
+    async with _keyed(tmp_path, test_agent) as bound:
+        store, sid, key = bound.storage, bound.sid, bound.alpha.project_key
+        if elsewhere:
+            await bound.add_session(sid, repo_root=bound.twin.repo_root)
+        first = await store.set_session_project(sid, key)
+
+        # SQLite keeps the old spelling on upsert and forbids a rename, so the
+        # test removes that guard to store a new spelling under the same key.
+        renamed = await store.upsert_project(
+            name="Alpha", repo_root=bound.alpha.repo_root,
+            progress_log_path=bound.alpha.progress_log_path)
+        assert (renamed.project_key, renamed.name) == (key, "alpha")
+        async with bound.without_trigger("trg_scribe_projects_name_guard"):
+            bound.sql("UPDATE scribe_projects SET name = 'Alpha' WHERE project_key = ?", key)
+
+        for expected in (None, 1):
+            assert await bound.assert_writes_nothing(
+                store.set_session_project(sid, key, expected)) == first
+        assert await store.get_session_project(sid) == first
+
+        await store.clear_session_project(sid, 1)
+        rebound = await store.set_session_project(sid, key, 2)
+        assert (rebound.project_name, rebound.binding_generation) == ("Alpha", 3)
+        assert await store.get_session_project(sid) == rebound
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+async def test_sqlite_keyed_refuses_unknown_session_and_key(tmp_path: Path, test_agent: str) -> None:
+    async with _keyed(tmp_path, test_agent) as bound:
+        store, sid = bound.storage, bound.sid
+        missing = "sqlite_binding_missing"
+        await bound.assert_refused(store.set_session_project(missing, bound.alpha.project_key), missing)
+        await bound.assert_refused(store.clear_session_project(missing), missing)
+        await bound.assert_refused(store.clear_session_project(missing, 0), missing)
+
+        for key in (None, "", "missing-project-key", "alpha"):
+            await bound.assert_refused(store.set_session_project(sid, key))
+        await store.set_session_project(sid, bound.alpha.project_key)
+        for key in (None, "", "missing-project-key", "beta"):
+            await bound.assert_refused(store.set_session_project(sid, key, 1))
+
+
+def _readback_fault(bound: _Keyed, name: str) -> str:
+    """Assignments that leave a row the table accepts but the caller did not ask for."""
+    another = lambda project: (  # noqa: E731
+        f"project_key = '{project.project_key}', project_name = '{project.name}'")
+    return {
+        "unresolved": "project_key = NULL, binding_state = 'unresolved', "
+                      "binding_state_reason = 'written'",
+        "another_key": another(bound.beta),
+        "another_key_same_name": another(bound.alpha),
+        "another_name": "project_name = 'beta'",
+        "generation_ahead": "binding_generation = binding_generation + 1",
+        "generation_restarted": "binding_generation = CASE binding_generation WHEN 1 THEN 7 ELSE 1 END",
+    }[name]
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True], ids=["first_bind", "rebind"])
+@pytest.mark.parametrize("fault", [
+    "another_key", "another_key_same_name", "another_name",
+    "generation_ahead", "generation_restarted", "unresolved",
+])
+async def test_sqlite_keyed_refused_readback_rolls_back(
+    tmp_path: Path, test_agent: str, fault: str, existing: bool
+) -> None:
+    async with _keyed(tmp_path, test_agent) as bound:
+        store, sid = bound.storage, bound.sid
+        if existing:
+            await store.set_session_project(sid, bound.alpha.project_key)
+            bound.backdate()
+
+        async with bound.fault(_readback_fault(bound, fault)):
+            await bound.assert_refused(store.set_session_project(sid, bound.twin.project_key))
+
+        record = await store.set_session_project(sid, bound.twin.project_key)
+        assert record.binding_generation == (2 if existing else 1)
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", [
+    "binding_state_reason = 'something_else'",
+    "project_name = 'alpha'",
+    "binding_generation = binding_generation + 1",
+    "project_name = 'alpha', project_key = (SELECT project_key FROM scribe_projects "
+    "WHERE name = 'beta'), binding_state = 'resolved', binding_state_reason = NULL",
+], ids=["another_reason", "name_put_back", "generation_ahead", "still_resolved"])
+async def test_sqlite_keyed_clear_refuses_a_row_that_is_not_the_tombstone(
+    tmp_path: Path, test_agent: str, fault: str
+) -> None:
+    async with _keyed(tmp_path, test_agent) as bound:
+        store, sid = bound.storage, bound.sid
+        await store.set_session_project(sid, bound.alpha.project_key)
+        bound.backdate()
+        record = await store.get_session_project(sid)
+
+        async with bound.fault(fault):
+            await bound.assert_refused(store.clear_session_project(sid))
+
+        assert await store.get_session_project(sid) == record
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+async def test_sqlite_keyed_writes_need_the_update_classifier(
+    tmp_path: Path, test_agent: str
+) -> None:
+    """Without it the written row reads back as asked, only the generation stands still."""
+    async with _keyed(tmp_path, test_agent) as bound:
+        store, sid = bound.storage, bound.sid
+        await store.set_session_project(sid, bound.alpha.project_key)
+
+        async with bound.without_trigger("trg_session_projects_classify_update"):
+            await bound.assert_refused(store.set_session_project(sid, bound.beta.project_key))
+            await bound.assert_refused(store.clear_session_project(sid))
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+async def test_sqlite_keyed_changed_binding_never_gets_an_earlier_time(
+    tmp_path: Path, test_agent: str
+) -> None:
+    async with _keyed(tmp_path, test_agent) as bound:
+        store, sid = bound.storage, bound.sid
+        await store.set_session_project(sid, bound.alpha.project_key)
+        # A row as older code left it: whole seconds, from this very second.
+        bound.sql(
+            "UPDATE session_projects SET updated_at = CURRENT_TIMESTAMP WHERE session_id = ?", sid)
+        times = [bound.row()["updated_at"]]
+
+        for change in (
+            lambda: store.set_session_project(sid, bound.beta.project_key),
+            lambda: store.clear_session_project(sid),
+            lambda: store.set_session_project(sid, bound.alpha.project_key),
+        ):
+            await change()
+            times.append(bound.row()["updated_at"])
+
+        # One text form (UTC, a space, no zone), so that old and new rows sort together.
+        assert times == sorted(times)
+        for written in times[1:]:
+            assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}", written), written
+
+
+_BINDING_STARTS = ("BEGIN IMMEDIATE","INSERT INTO SESSION_PROJECTS", "UPDATE SESSION_PROJECTS")
+
+
+def _announcing_connect(original, announce, armed):
+    """Connections that report when a caller reaches for the write lock."""
+
+    class Announcing(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if armed() and " ".join(sql.upper().split()).startswith(_BINDING_STARTS):
+                announce()
+            return super().execute(sql, parameters)
+
+    def connect(*args, **kwargs):
+        kwargs.setdefault("factory", Announcing)
+        return original(*args, **kwargs)
+
+    return connect
+
+
+def _assert_one_winner(bound: _Keyed, outcomes: list, expected: int) -> None:
+    assert sorted(outcome[0] for outcome in outcomes) == ["ConflictError", "ok"], outcomes
+    winner = next(outcome for outcome in outcomes if outcome[0] == "ok")
+    assert int(winner[1]) == expected + 1
+    assert bound.row()["binding_generation"] == expected + 1
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.parametrize("existing", [False, True], ids=["no_row_yet", "existing_row"])
+def test_sqlite_keyed_same_expectation_in_two_threads_succeeds_once(
+    tmp_path: Path, test_agent: str, monkeypatch: pytest.MonkeyPatch, existing: bool
+) -> None:
+    armed, waiting = threading.Event(), threading.Semaphore(0)
+    seen = threading.local()
+
+    def announce():
+        if not getattr(seen, "done", False):
+            seen.done = True
+            waiting.release()
+
+    monkeypatch.setattr(sqlite3, "connect", _announcing_connect(
+        sqlite3.connect, announce, lambda: armed.is_set()))
+    started = threading.Barrier(3)
+    go = threading.Event()
+    outcomes: list = []
+
+    async def scenario():
+        async with _keyed(tmp_path, test_agent) as bound:
+            expected = 0
+            if existing:
+                expected = (await bound.storage.set_session_project(
+                    bound.sid, bound.twin.project_key)).binding_generation
+
+            def caller(target):
+                async def body():
+                    store = SQLiteStorage(bound.path)  # own locks, as in another owner
+                    try:
+                        await store.setup()
+                        started.wait(30)
+                        assert go.wait(30)
+                        try:
+                            record = await store.set_session_project(
+                                bound.sid, target.project_key, expected)
+                            outcomes.append(("ok", record.binding_generation))
+                        except Exception as exc:  # the other one must be a conflict
+                            assert bound.sid not in str(exc)
+                            outcomes.append((type(exc).__name__, str(exc)))
+                    finally:
+                        await store.close()
+
+                asyncio.run(body())
+
+            threads = [threading.Thread(target=caller, args=(target,))
+                       for target in (bound.alpha, bound.beta)]
+            for thread in threads:
+                thread.start()
+            started.wait(30)
+            holder = _binding_connect(bound.path)
+            try:
+                holder.execute("BEGIN IMMEDIATE")
+                armed.set()
+                go.set()
+                assert waiting.acquire(timeout=30) and waiting.acquire(timeout=30)
+            finally:
+                armed.clear()
+                holder.rollback()
+                holder.close()
+                for thread in threads:
+                    thread.join(60)
+            _assert_one_winner(bound, outcomes, expected)
+
+    asyncio.run(scenario())
+
+
+_BINDING_CALLER = """
+import asyncio, sqlite3, sys
+from scribe_mcp.storage.sqlite import SQLiteStorage
+
+path, sid, key, expected = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+state = {"armed": False, "said": False}
+
+class Announcing(sqlite3.Connection):
+    def execute(self, sql, parameters=()):
+        statement = " ".join(sql.upper().split())
+        starts = ("BEGIN IMMEDIATE", "INSERT INTO SESSION_PROJECTS", "UPDATE SESSION_PROJECTS")
+        if state["armed"] and not state["said"] and statement.startswith(starts):
+            state["said"] = True
+            print("@@waiting", flush=True)
+        return super().execute(sql, parameters)
+
+original = sqlite3.connect
+sqlite3.connect = lambda *args, **kwargs: original(*args, factory=Announcing, **kwargs)
+
+async def main():
+    store = SQLiteStorage(path)
+    await store.setup()
+    print("@@ready", flush=True)
+    sys.stdin.readline()
+    state["armed"] = True
+    try:
+        record = await store.set_session_project(sid, key, expected)
+        print(f"@@ok {record.binding_generation}", flush=True)
+    except Exception as exc:
+        print(f"@@{type(exc).__name__} {exc}", flush=True)
+    finally:
+        await store.close()
+
+asyncio.run(main())
+"""
+
+
+def _next_report(process) -> list:
+    for line in process.stdout:
+        if line.startswith("@@"):
+            return line[2:].split(maxsplit=1)
+    pytest.fail("the caller ended without a report")
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.parametrize("existing", [False, True], ids=["no_row_yet", "existing_row"])
+def test_sqlite_keyed_same_expectation_in_two_processes_succeeds_once(
+    tmp_path: Path, test_agent: str, existing: bool
+) -> None:
+    source = Path(scribe_mcp.__file__).resolve().parents[1]
+    env = dict(os.environ, PYTHONPATH=f"{source}{os.pathsep}{source.parent}")
+
+    async def scenario():
+        async with _keyed(tmp_path, test_agent) as bound:
+            expected = 0
+            if existing:
+                expected = (await bound.storage.set_session_project(
+                    bound.sid, bound.twin.project_key)).binding_generation
+            callers = []
+            holder = _binding_connect(bound.path)
+            try:
+                for target in (bound.alpha, bound.beta):
+                    callers.append(subprocess.Popen(
+                        [sys.executable, "-c", _BINDING_CALLER, str(bound.path), bound.sid,
+                         target.project_key, str(expected)],
+                        cwd=tmp_path, env=env, stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True))
+                for process in callers:
+                    assert _next_report(process)[0].strip() == "ready"
+                holder.execute("BEGIN IMMEDIATE")
+                for process in callers:
+                    process.stdin.write("go\n")
+                    process.stdin.flush()
+                for process in callers:
+                    assert _next_report(process)[0].strip() == "waiting"
+                holder.rollback()
+                outcomes = [_next_report(process) for process in callers]
+            finally:
+                holder.close()
+                for process in callers:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait()
+            assert all(bound.sid not in " ".join(outcome) for outcome in outcomes)
+            _assert_one_winner(bound, [[part.strip() for part in outcome] for outcome in outcomes], expected)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.core
+@pytest.mark.regression
+@pytest.mark.storage
+@pytest.mark.asyncio
+async def test_sqlite_keyed_remote_shape_works_through_the_rest_route(
+    tmp_path: Path, test_agent: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+
+    import scribe_mcp.server as server_module
+    import scribe_mcp.server_sse as sse_module
+    from scribe_mcp.storage.remote import RemoteStorageBackend
+
+    async with _keyed(tmp_path, test_agent) as bound:
+        store, sid = bound.storage, bound.sid
+        monkeypatch.setattr(server_module, "storage_backend", store)
+        monkeypatch.setattr(server_module, "begin_transport_operation",
+                            AsyncMock(return_value="running"))
+        monkeypatch.setattr(server_module, "end_transport_operation", AsyncMock())
+        monkeypatch.setattr(sse_module, "_is_public_release_transport", lambda: False)
+        app = Starlette(routes=[Route(
+            "/api/v1/backend/{operation}", sse_module.handle_backend_operation, methods=["POST"])])
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://scribe.test"
+        ) as client:
+
+            async def call(operation, **body):
+                return await client.post(
+                    f"/api/v1/backend/{operation}", json={"session_id": sid, **body})
+
+            response = await call("set_session_project",
+                                  project_key=bound.alpha.project_key, expected_generation=None)
+            assert response.status_code == 200, response.text
+            decoder = RemoteStorageBackend.__new__(RemoteStorageBackend)  # only its record decoder
+            record = decoder._to_session_binding_record(response.json()["result"])
+            assert record == await store.get_session_project(sid)
+
+            response = await call("clear_session_project", expected_generation=0)
+            assert response.json()["type"] == "ConflictError"
+            assert sid not in response.text
+
+            response = await call("clear_session_project", expected_generation=1)
+            assert response.json() == {"result": None}
+            assert await store.get_session_project(sid) is None
