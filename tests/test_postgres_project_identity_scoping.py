@@ -73,7 +73,7 @@ async def _seed_delete_project(storage, *, name, root, session, test_agent):
         "INSERT INTO scribe_sessions(session_id, agent_id, repo_root) VALUES ($1, $2, $3)",
         session, test_agent, root,
     )
-    await storage.set_session_project(session, name)
+    await storage.set_session_project(session, project.project_key)
     await storage.set_agent_project(test_agent, name, None, test_agent, session)
     await storage.upsert_agent_recent_project(test_agent, name)
     await storage._execute(
@@ -113,7 +113,10 @@ async def test_postgres_delete_unique_canonical_cleanup(delete_postgres_storage,
         "INSERT INTO scribe_sessions(session_id, agent_id, repo_root) VALUES ('unresolved', $1, '/tmp/missing')",
         test_agent,
     )
-    await storage.set_session_project("unresolved", target.name)
+    # A row without a key, as a name-only writer leaves it when the session's root has no such project.
+    await storage._execute(
+        "INSERT INTO session_projects(session_id, project_name) VALUES ('unresolved', $1)", target.name
+    )
     await storage.set_agent_project(f"{test_agent}:unknown", target.name, None, test_agent, "missing")
     before = await _delete_snapshot(storage)
     assert await storage.delete_project("Delete Target") is True
