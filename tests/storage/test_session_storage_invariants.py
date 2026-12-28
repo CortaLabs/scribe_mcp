@@ -447,6 +447,36 @@ async def test_postgres_binding_key_selects_same_named_project_after_root_change
 @pytest.mark.integration
 @pytest.mark.postgres
 @pytest.mark.asyncio
+@pytest.mark.parametrize("elsewhere", [False, True], ids=["same_root", "other_root"])
+async def test_postgres_binding_new_spelling_of_the_project_is_the_same_target(
+    bound: _Bound, elsewhere
+) -> None:
+    store, sid, key = bound.storage, bound.sid, bound.alpha.project_key
+    if elsewhere:
+        await bound.add_session(sid, repo_root=bound.twin.repo_root)
+    first = await store.set_session_project(sid, key)
+
+    # The key is built from the normalized name, so only the stored spelling changes.
+    renamed = await store.upsert_project(
+        name="Alpha", repo_root=bound.alpha.repo_root,
+        progress_log_path=bound.alpha.progress_log_path)
+    assert (renamed.project_key, renamed.name) == (key, "Alpha")
+
+    before = await bound.snapshot()
+    for expected in (None, 1):
+        assert await store.set_session_project(sid, key, expected) == first
+        assert await bound.snapshot() == before
+    assert await store.get_session_project(sid) == first
+
+    await store.clear_session_project(sid, 1)
+    rebound = await store.set_session_project(sid, key, 2)
+    assert (rebound.project_name, rebound.binding_generation) == ("Alpha", 3)
+    assert await store.get_session_project(sid) == rebound
+
+
+@pytest.mark.integration
+@pytest.mark.postgres
+@pytest.mark.asyncio
 async def test_postgres_binding_refuses_unknown_session_and_key(bound: _Bound) -> None:
     store, sid = bound.storage, bound.sid
     missing = _sid("postgres_missing")
