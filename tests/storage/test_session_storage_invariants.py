@@ -220,7 +220,9 @@ class _Bound:
 
     @asynccontextmanager
     async def connection(self):
-        conn = await asyncpg.connect(self.dsn)
+        # The same search path as the storage's own pool: its tables are not in public.
+        conn = await asyncpg.connect(
+            self.dsn, server_settings={"search_path": f"{self.storage.schema_name},public"})
         try:
             yield conn
         finally:
