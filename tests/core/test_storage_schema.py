@@ -1138,9 +1138,12 @@ def test_sqlite_registry_switch_to_wal_is_bounded_by_the_registry_timeout(
 @pytest.mark.regression
 @pytest.mark.storage
 def test_runtime_registry_that_cannot_be_opened_is_warned_about_once(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    attempts: list[bool] = []
+
     def _refuse() -> None:
+        attempts.append(True)
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(
@@ -1153,6 +1156,7 @@ def test_runtime_registry_that_cannot_be_opened_is_warned_about_once(
             remote_server_url="",
             public_release=False,
             release_profile="internal",
+            project_root=tmp_path,  # no repository overrides to pick up
         ),
     )
     monkeypatch.setattr(project_registry, "ProjectRegistry", _refuse)
@@ -1162,6 +1166,7 @@ def test_runtime_registry_that_cannot_be_opened_is_warned_about_once(
         first = project_registry.get_runtime_project_registry()
         second = project_registry.get_runtime_project_registry()
 
+    assert attempts == [True]  # the open itself failed, once, and not the setup
     assert first is second and first.available is False
     assert first.get_registry_advisory_context()["reason_code"] == "runtime_registry_bootstrap_error"
     warnings = [r for r in caplog.records if r.name == project_registry.__name__]
