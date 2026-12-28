@@ -587,8 +587,9 @@ def test_migration_007_classifies_unresolved_legacy_bindings_instead_of_refusing
             ) == 1
 
             # Caller identity fields are assertions, never authority. Generation is
-            # owned by the trigger, and keys must agree with the canonical project
-            # selected through the session repository.
+            # owned by the trigger. A supplied key must agree with the name of the
+            # project it selects; only a name without a key is looked up in the
+            # session repository.
             await conn.execute(
                 "UPDATE session_projects SET binding_generation = 999 "
                 "WHERE session_id = 's-normal';"
@@ -1239,6 +1240,8 @@ def test_migration_008_supplied_key_must_match_one_project_and_its_name(m007_dat
                 "s-wrong-name": ("same", "pk-away", None, "project_key_mismatch"),
                 "s-unknown": ("same", "pk-nowhere", None, "project_key_mismatch"),
                 "s-padded": ("away", " pk-away ", None, "project_key_mismatch"),
+                "s-other-case": ("SAME", "pk-same-home", None, "project_key_mismatch"),
+                "s-padded-name": (" same ", "pk-same-home", None, "project_key_mismatch"),
                 "s-blank": ("same", "   ", None, "project_key_missing"),
                 "s-empty": ("same", "", None, "project_key_missing"),
                 "s-unnamed": (None, "pk-away", None, "project_name_absent"),
@@ -1278,8 +1281,10 @@ def test_migration_008_generation_follows_cross_root_binding_changes_only(m007_d
                 conn,
                 ("home", _M008_HOME, "pk-home"),
                 ("away", _M008_AWAY, "pk-away"),
+                ("same", _M008_HOME, "pk-same-home"),
+                ("same", _M008_AWAY, "pk-same-away"),
             )
-            await _add_sessions(conn, "s-life")
+            await _add_sessions(conn, "s-life", "s-key", "s-rename", "s-names", "s-reason")
             await _bind(conn, "s-life", "away", "pk-away")
 
             touched = await _update(conn, "s-life", "updated_at = NOW(), binding_generation = 900")
@@ -1306,6 +1311,42 @@ def test_migration_008_generation_follows_cross_root_binding_changes_only(m007_d
                 conn, "s-life", "project_name = 'away', project_key = 'pk-away'"
             )
             assert _outcome(rebound) == ("away", "pk-away", "resolved", None, 5)
+
+            # Only the key changes: two projects share the name.
+            await _bind(conn, "s-key", "same", "pk-same-home")
+            for key, generation in (
+                ("pk-same-away", 2),
+                ("pk-same-away", 2),
+                ("pk-same-home", 3),
+            ):
+                moved = await _update(conn, "s-key", "project_key = $2", key)
+                assert _outcome(moved) == ("same", key, "resolved", None, generation)
+
+            # A new name with the key taken off in one write is a name write.
+            await _bind(conn, "s-rename", "away", "pk-away")
+            renamed = await _update(
+                conn, "s-rename", "project_name = 'home', project_key = NULL"
+            )
+            assert _outcome(renamed) == ("home", "pk-home", "resolved", None, 2)
+
+            # Only the name changes: both names are unresolved for the same reason.
+            await _bind(conn, "s-names", "ghost-a")
+            for _ in range(2):
+                other = await _update(conn, "s-names", "project_name = 'ghost-b'")
+                assert _outcome(other) == (
+                    "ghost-b", None, "unresolved", "project_identity_zero_matches", 2
+                )
+
+            # Only the reason changes: the same name, now with an unknown key.
+            unkeyed = await _bind(conn, "s-reason", "ghost")
+            assert _outcome(unkeyed) == (
+                "ghost", None, "unresolved", "project_identity_zero_matches", 1
+            )
+            for _ in range(2):
+                keyed = await _update(conn, "s-reason", "project_key = 'pk-nowhere'")
+                assert _outcome(keyed) == (
+                    "ghost", None, "unresolved", "project_key_mismatch", 2
+                )
         finally:
             await conn.close()
 
@@ -1324,7 +1365,7 @@ def test_migration_008_generation_follows_cross_root_binding_changes_only(m007_d
         ("project_key = NULL", "project_key_missing"),
     ],
 )
-def test_migration_008_deleted_target_never_repoints_to_the_same_name(
+def test_migration_008_update_that_loses_the_target_does_not_repoint(
     m007_database, assignments, reason
 ):
     import asyncpg
