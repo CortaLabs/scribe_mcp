@@ -26,7 +26,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--version",
         action="version",
-        version="scribe-mcp 2.15.44",
+        version="scribe-mcp 2.15.45",
     )
     parser.add_argument(
         "--transport",

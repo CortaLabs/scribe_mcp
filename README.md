@@ -45,7 +45,11 @@ Scribe turns that into a tighter loop:
 
 ## Maintenance candidate
 
-Maintenance candidate: `scribe-mcp 2.15.44` · Updated: `2026-12-28`
+Maintenance candidate: `scribe-mcp 2.15.45` · Updated: `2026-12-28`
+
+On SQLite, several Scribe processes can now start at the same time on a database file that does not exist yet. Before, most of them failed with `duplicate column name` or `database is locked`, and some started without their project registry and did not say so. A process now accepts a column that another one has just added and waits a bounded time for the switch to WAL. If the project registry still cannot be opened, the log says why. PostgreSQL is not affected.
+
+### Retained 2.15.44 evidence
 
 On PostgreSQL, logging a tool call no longer runs the whole schema setup again. Before, every tool call took the schema lock and replaced a trigger on the session table for its log entry, so entries queued behind each other and behind open readers of that table. Now a storage instance runs the setup once, and again only if a table is missing. SQLite is not affected.
 
