@@ -957,6 +957,7 @@ class TestSBRScheduler:
             double.fault = fault
             waited, between, high = Counter(), {}, [0, 0, 0]
             since, marked, windows, unseen_from, unseen_marked = {}, set(), 0, now(clock), False
+            reported = set()
 
             def truth():
                 nonlocal windows
@@ -968,6 +969,7 @@ class TestSBRScheduler:
                     if name not in servable:
                         del since[name]
                         marked.discard(name)
+                        reported.discard(name)
                 for name in servable:
                     since.setdefault(name, at)
                     if at - since[name] >= timedelta(seconds=5) and name not in marked:
@@ -1023,6 +1025,7 @@ class TestSBRScheduler:
                     unseen_from, unseen_marked = now(clock), False
                     since.clear()
                     marked.clear()
+                    reported.clear()
                 top_up()
                 truth()
                 for _ in range(rng.choice((1, 1, 8))):
@@ -1034,6 +1037,8 @@ class TestSBRScheduler:
                     double.refused.clear()
                     counted = scheduling.metrics_snapshot().starvation_windows_ge_5s
                     due = not unseen_marked and at - unseen_from >= timedelta(seconds=5)
+                    ripe = {name for name, start in since.items()
+                            if at - start >= timedelta(seconds=5) and name not in reported}
                     try:
                         row = await scheduling.claim_next("property", lease_ms=5000)
                         raised = False
@@ -1043,6 +1048,10 @@ class TestSBRScheduler:
                     # No counted wait was shorter than five seconds, and the one
                     # project never served or capped is not missed.
                     assert metrics.starvation_windows_ge_5s <= windows, where
+                    # One call observes twice; together it may count each such wait once.
+                    assert metrics.starvation_windows_ge_5s - counted <= len(ripe), (where, ripe)
+                    # Read only to learn which of the waits has now been counted.
+                    reported |= scheduling._starved_projects
                     if due:
                         assert metrics.starvation_windows_ge_5s > counted, where
                         unseen_marked = True
@@ -1113,6 +1122,7 @@ class TestSBRScheduler:
                         assert total[other] <= rounds * (quantum + largest - 1), (where, watched, other, total)
                     since.pop(row.canonical_project_key, None)
                     marked.discard(row.canonical_project_key)
+                    reported.discard(row.canonical_project_key)
                     truth()
 
     @pytest.mark.asyncio
@@ -1162,6 +1172,54 @@ class TestSBRScheduler:
         for served, divisor in ((lanes, quanta), (heavy, weights)):
             rates = [served[key] / divisor[key] for key in divisor]
             assert max(rates) / min(rates) < 1.05, served
+
+    @pytest.mark.asyncio
+    async def test_the_cost_of_the_claimed_job_is_charged(self):
+        module = scheduler_contract()
+        clock = ManualClock()
+        double = QueueDouble(clock)
+        scheduling = module.BackgroundSchedulerV1(double,
+            module.BackgroundSchedulerConfigV1(4, 1, 1, 1), clock=lambda: now(clock))
+        double.add("heavy", "A")
+        # A unit job is costed; an older four-unit job arrives before the claim.
+        double.fault = lambda key: double.add(*key, units=4, created_at=EPOCH - timedelta(seconds=1))
+        row = await scheduling.claim_next("turn", lease_ms=60000)
+        assert row.payload_bytes == 4 * 65536
+        assert scheduling._lane_turns.credit == {"heavy": -3}
+        assert scheduling._project_turns["heavy"].credit == {"A": -3}
+
+    @pytest.mark.asyncio
+    async def test_recover_leaves_no_turn_state(self, tmp_path):
+        async with queue_world(tmp_path) as (clock, backend, store, scheduling, bound):
+            for lane in ("durable", "heavy"):
+                for n in range(2):
+                    await ready(store, intent(clock, lane, n, lane=lane), bound)
+            for _ in range(2):
+                assert await scheduling.claim_next("turn", lease_ms=600000) is not None
+            assert scheduling._lane_turns.order and scheduling._project_turns
+            await scheduling.recover()
+            assert scheduling._lane_turns == scheduler_contract()._Turns()
+            assert scheduling._project_turns == {}
+
+    def test_a_new_entry_joins_at_the_back(self):
+        turns = scheduler_contract()._Turns()
+        turns.retain({"b"})
+        turns.retain({"a", "b"})
+        assert turns.order == ["b", "a"]
+
+    def test_a_drained_entry_loses_its_credit(self):
+        turns = scheduler_contract()._Turns()
+        turns.retain({"a", "b"})
+        turns.credit["a"] = 3
+        turns.retain({"b"})
+        turns.retain({"a", "b"})
+        assert turns.credit["a"] == 0
+
+    def test_skipped_rounds_leave_the_nearest_entry_one_short(self):
+        turns = scheduler_contract()._Turns()
+        turns.retain({"a", "b"})
+        assert turns.choose({"a": 5, "b": 7}, lambda key: 1) == "a"
+        assert turns.credit == {"a": 5, "b": 4}
 
     @pytest.mark.asyncio
     async def test_a_blocked_lane_keeps_its_place(self, tmp_path):
