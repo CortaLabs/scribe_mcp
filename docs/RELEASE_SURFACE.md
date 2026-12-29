@@ -1,7 +1,13 @@
 # Release Surface
 
-Updated: **2026-12-28**
-Applies to: **2.15.45 SQLite first-start maintenance candidate**
+Updated: **2026-12-29**
+Applies to: **2.15.46 bounded repository search maintenance candidate**
+
+## 2.15.46 source candidate
+
+Repository search prunes the `.council/worktrees` containers it encounters during traversal. Hidden project files and ordinary source directories named `worktrees` remain searchable. An authorized checkout is searchable through an explicit `path`.
+
+Search scans use up to two dedicated workers. A scan reports partial results when it reaches its time, directory entry, or estimated content byte limit. Cancelling a request stops the scan at its next checkpoint after the current file operation returns. Package verification, supervised live acceptance and publication remain pending.
 
 ## 2.15.45 source candidate
 

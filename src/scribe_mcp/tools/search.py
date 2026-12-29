@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from pathlib import Path
+from stat import S_ISREG
+from threading import Event
+from time import monotonic
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 from scribe_mcp import server as server_module
@@ -108,6 +114,12 @@ _MAX_FILE_SIZE_BYTES_DEFAULT = 10 * 1024 * 1024  # 10 MB
 # Bytes to read for binary content detection
 _BINARY_CHECK_BYTES = 8192
 
+# Keep repository searches independent of the MCP loop and its shared executor.
+_SEARCH_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="scribe-search")
+_SCAN_TIMEOUT_SECONDS = 10.0
+_SCAN_ENTRY_LIMIT = 20_000
+_SCAN_BYTE_LIMIT = 128 * 1024 * 1024
+
 # Maximum characters per line in search results (prevents output explosion)
 MAX_LINE_LENGTH = 500  # characters - safety limit for output size
 MAX_REGEX_PATTERN_LENGTH = 256
@@ -173,6 +185,65 @@ class TraversalStats:
     skipped_denied: int = 0
 
 
+@dataclass
+class _SearchBudget:
+    cancelled: Event = field(default_factory=Event)
+    deadline: float = field(default_factory=lambda: monotonic() + _SCAN_TIMEOUT_SECONDS)
+    entries: int = 0
+    bytes: int = 0
+    truncation_reason: Optional[str] = None
+
+    def stopped(self) -> bool:
+        if self.cancelled.is_set():
+            return True
+        if self.truncation_reason is None and monotonic() >= self.deadline:
+            self.truncation_reason = "search scan time limit reached"
+        return self.truncation_reason is not None
+
+    def take_entry(self) -> bool:
+        if self.stopped():
+            return False
+        if self.entries >= _SCAN_ENTRY_LIMIT:
+            self.truncation_reason = "search scan entry limit reached"
+            return False
+        self.entries += 1
+        return True
+
+    def take_bytes(self, size: int) -> bool:
+        if self.stopped():
+            return False
+        if self.bytes + size > _SCAN_BYTE_LIMIT:
+            self.truncation_reason = "search scan byte limit reached"
+            return False
+        self.bytes += size
+        return True
+
+
+def _walk_file_candidates(root: Path, budget: _SearchBudget) -> Iterator[Path]:
+    """Yield a directory's files before its children, with entry checkpoints."""
+    pending = [root]
+    while pending and not budget.stopped():
+        directory = pending.pop()
+        children = []
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if not budget.take_entry():
+                        return
+                    if entry.is_dir(follow_symlinks=False):
+                        # Prune containers discovered during the walk. A worktree
+                        # selected as the starting root still gets searched normally.
+                        if entry.name not in _SKIP_DIRS and not (
+                            directory.name == ".council" and entry.name == "worktrees"
+                        ):
+                            children.append(Path(entry.path))
+                    else:
+                        yield Path(entry.path)
+        except OSError:
+            continue
+        pending.extend(reversed(children))
+
+
 def _iterate_files(
     root: Path,
     glob_pattern: Optional[str],
@@ -180,6 +251,9 @@ def _iterate_files(
     skip_binary: bool = True,
     max_file_size_bytes: int = _MAX_FILE_SIZE_BYTES_DEFAULT,
     stats: Optional[TraversalStats] = None,
+    *,
+    repo_root: Optional[Path] = None,
+    budget: Optional[_SearchBudget] = None,
 ) -> Iterator[Path]:
     """Yield files under *root* respecting filters and skip rules.
 
@@ -188,6 +262,13 @@ def _iterate_files(
     - Skips files larger than *max_file_size_bytes*.
     - Applies glob and type filters.
     """
+    single_file = root.is_file()
+    if single_file:
+        # The explicit file itself is the requested scope.
+        glob_pattern = None
+        file_type = None
+        skip_binary = False
+
     type_extensions: Optional[set] = None
     if file_type:
         exts = TYPE_TO_EXTENSIONS.get(file_type.lower())
@@ -205,56 +286,46 @@ def _iterate_files(
         if glob_pattern.startswith("**/"):
             glob_candidates.append(glob_pattern[3:])
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        # Prune skipped directories in-place
-        dirnames[:] = [
-            d for d in dirnames
-            if d not in _SKIP_DIRS
-        ]
+    repo_root = repo_root if repo_root is not None else root.resolve()
+    budget = budget if budget is not None else _SearchBudget()
+    candidates = (root,) if single_file else _walk_file_candidates(root, budget)
+    for fpath in candidates:
+        # Count skipped files only after the type and glob filters.
+        if type_extensions and fpath.suffix.lower() not in type_extensions:
+            continue
+        if glob_candidates and not any(
+            fnmatch(str(fpath.relative_to(root)), candidate) or fnmatch(fpath.name, candidate)
+            for candidate in glob_candidates
+        ):
+            continue
 
-        for fname in filenames:
-            fpath = Path(dirpath) / fname
-
-            # Type filter FIRST -- so skip stats only count relevant files
-            if type_extensions and fpath.suffix.lower() not in type_extensions:
-                continue
-
-            # Glob filter FIRST -- match against repo-relative path
-            if glob_pattern:
-                try:
-                    rel = str(fpath.relative_to(root))
-                except ValueError:
-                    continue
-                assert glob_candidates is not None
-                if not any(
-                    fnmatch(rel, candidate) or fnmatch(fname, candidate)
-                    for candidate in glob_candidates
-                ):
-                    continue
-
-            # Skip binary by extension (only for files that passed type/glob)
-            if skip_binary and _is_binary_extension(fpath):
-                if stats:
-                    stats.skipped_binary += 1
-                continue
-
-            # Size check (only for files that passed type/glob)
-            try:
-                fsize = fpath.stat().st_size
-                if fsize > max_file_size_bytes:
-                    if stats:
-                        stats.skipped_size += 1
-                    continue
-            except OSError:
-                continue
-
-            # Binary content check (null bytes)
-            if skip_binary and _is_binary_content(fpath):
-                if stats:
-                    stats.skipped_binary += 1
-                continue
-
-            yield fpath
+        target = _authorized_file(fpath, repo_root, stats)
+        if target is None:
+            continue
+        if skip_binary and _is_binary_extension(fpath):
+            if stats:
+                stats.skipped_binary += 1
+            continue
+        try:
+            metadata = target.stat()
+        except OSError:
+            continue
+        if not S_ISREG(metadata.st_mode):
+            continue
+        size = metadata.st_size
+        if not single_file and size > max_file_size_bytes:
+            if stats:
+                stats.skipped_size += 1
+            continue
+        if not budget.take_bytes(size + (min(size, _BINARY_CHECK_BYTES) if skip_binary else 0)):
+            return
+        if skip_binary and _is_binary_content(target):
+            if stats:
+                stats.skipped_binary += 1
+            continue
+        if budget.stopped():
+            return
+        yield fpath
 
 
 # ---------------------------------------------------------------------------
@@ -284,6 +355,25 @@ def _is_denied(path: Path, repo_root: Path) -> bool:
     if rel_str and _matches_any(rel_str, _DEFAULT_DENYLIST):
         return True
     return False
+
+
+def _authorized_file(
+    path: Path, repo_root: Path, stats: Optional[TraversalStats],
+) -> Optional[Path]:
+    """Check both the candidate and its resolved destination before opening it."""
+    try:
+        target = path.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if (
+        not target.is_relative_to(repo_root)
+        or _is_denied(path, repo_root)
+        or (target != path and _is_denied(target, repo_root))
+    ):
+        if stats:
+            stats.skipped_denied += 1
+        return None
+    return target
 
 
 # ---------------------------------------------------------------------------
@@ -321,11 +411,14 @@ def _search_file(
     max_matches: int = 50,
     before: int = 0,
     after: int = 0,
+    budget: Optional[_SearchBudget] = None,
 ) -> List[Match]:
     """Search a single file for pattern matches with optional context lines.
 
     Handles overlapping contexts by merging nearby matches.
     """
+    if budget and budget.stopped():
+        return []
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except (OSError, UnicodeDecodeError):
@@ -337,6 +430,8 @@ def _search_file(
     # Find all matching line indices first
     match_indices: List[int] = []  # 0-based indices
     for i, line in enumerate(all_lines):
+        if i % 256 == 0 and budget and budget.stopped():
+            break
         if compiled_pattern.search(line):
             match_indices.append(i)
             if len(match_indices) >= max_matches:
@@ -348,6 +443,8 @@ def _search_file(
     # Build matches with context
     matches: List[Match] = []
     for idx in match_indices:
+        if budget and budget.cancelled.is_set():
+            break
         ctx_before: List[str] = []
         ctx_after: List[str] = []
 
@@ -373,12 +470,15 @@ def _search_file_multiline(
     path: Path,
     compiled_pattern: "re.Pattern[str]",
     max_matches: int = 50,
+    budget: Optional[_SearchBudget] = None,
 ) -> List[Match]:
     """Search a file with multiline pattern (pattern can span multiple lines).
 
     Reads entire file content and applies regex across line boundaries.
     Returns matches with the starting line number.
     """
+    if budget and budget.stopped():
+        return []
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except (OSError, UnicodeDecodeError):
@@ -388,10 +488,14 @@ def _search_file_multiline(
     # Build line offset map for translating byte offsets to line numbers
     line_starts: List[int] = [0]
     for i, ch in enumerate(text):
+        if i % 4096 == 0 and budget and budget.stopped():
+            return []
         if ch == "\n":
             line_starts.append(i + 1)
 
     for m in compiled_pattern.finditer(text):
+        if budget and budget.stopped():
+            break
         # Find line number from match start position
         pos = m.start()
         # Binary search for line number
@@ -707,6 +811,9 @@ async def search(
 
     Search across repository files using regex or literal patterns.
     Supports file type filtering, glob patterns, and multiple output modes.
+    Broad searches skip nested `.council/worktrees` checkouts. Select a
+    permitted checkout with `path`, or narrow `path` or `glob` if a scan
+    limit truncates your results.
 
     Parameters:
         agent: Agent identifier (required for audit trail)
@@ -892,64 +999,63 @@ async def search(
 
     # --- File traversal ---
     max_size_bytes = max_file_size_mb * 1024 * 1024
-    traversal_stats = TraversalStats()
+    budget = _SearchBudget()
 
-    # Handle single-file search
-    if search_root.is_file():
-        files_iter: Iterator[Path] = iter([search_root])
-    else:
-        files_iter = _iterate_files(
-            root=search_root,
-            glob_pattern=glob,
-            file_type=type,
-            skip_binary=skip_binary,
-            max_file_size_bytes=max_size_bytes,
-            stats=traversal_stats,
+    def scan() -> Tuple[List[FileResult], int, int, TraversalStats]:
+        traversal_stats = TraversalStats()
+        results: List[FileResult] = []
+        files_searched = 0
+        total_matches = 0
+        candidates = _iterate_files(
+            root=search_root, glob_pattern=glob, file_type=type,
+            skip_binary=skip_binary, max_file_size_bytes=max_size_bytes,
+            stats=traversal_stats, repo_root=repo_root, budget=budget,
         )
+        with closing(candidates):
+            for fpath in candidates:
+                if budget.stopped():
+                    break
+                remaining = max_total_matches - total_matches
+                if remaining <= 0:
+                    budget.truncation_reason = f"max_total_matches ({max_total_matches}) reached"
+                    break
+                # Recheck the target before the content read, independently of
+                # the directory iteration and the optional binary sniff.
+                target = _authorized_file(fpath, repo_root, traversal_stats)
+                if target is None:
+                    continue
 
-    # --- Search loop ---
-    results: List[FileResult] = []
-    files_searched = 0
-    total_matches = 0
-    hit_total_limit = False
+                files_searched += 1
+                limit = min(max_matches_per_file, remaining)
+                if multiline:
+                    file_matches = _search_file_multiline(
+                        target, compiled, max_matches=limit, budget=budget,
+                    )
+                else:
+                    file_matches = _search_file(
+                        target, compiled, max_matches=limit,
+                        before=ctx_before, after=ctx_after, budget=budget,
+                    )
+                if file_matches:
+                    rel = str(fpath.relative_to(repo_root))
+                    results.append(
+                        FileResult(file=rel, matches=file_matches, match_count=len(file_matches))
+                    )
+                    total_matches += len(file_matches)
+                    if len(results) >= max_files:
+                        break
+                if budget.stopped():
+                    break
+        return results, files_searched, total_matches, traversal_stats
 
-    for fpath in files_iter:
-        # Denylist check
-        if _is_denied(fpath, repo_root):
-            traversal_stats.skipped_denied += 1
-            continue
-
-        files_searched += 1
-
-        # Remaining budget per file
-        remaining = max_total_matches - total_matches
-        if remaining <= 0:
-            hit_total_limit = True
-            break
-
-        per_file_limit = min(max_matches_per_file, remaining)
-
-        # Choose search strategy
-        if multiline:
-            file_matches = _search_file_multiline(fpath, compiled, max_matches=per_file_limit)
-        else:
-            file_matches = _search_file(
-                fpath, compiled, max_matches=per_file_limit,
-                before=ctx_before, after=ctx_after,
-            )
-
-        if file_matches:
-            try:
-                rel = str(fpath.relative_to(repo_root))
-            except ValueError:
-                rel = str(fpath)
-
-            fr = FileResult(file=rel, matches=file_matches, match_count=len(file_matches))
-            results.append(fr)
-            total_matches += len(file_matches)
-
-            if len(results) >= max_files:
-                break
+    try:
+        results, files_searched, total_matches, traversal_stats = await (
+            asyncio.get_running_loop().run_in_executor(_SEARCH_EXECUTOR, scan)
+        )
+    finally:
+        # Cancelling the await does not interrupt a running OS read. The
+        # worker sees this at its next checkpoint before reading another file.
+        budget.cancelled.set()
 
     # --- Pagination logic (TP-3.2) ---
     # Flatten all matches across files for pagination
@@ -1008,9 +1114,9 @@ async def search(
     # Add pagination metadata to structured result
     structured["pagination"] = pagination_info
 
-    if hit_total_limit:
+    if budget.truncation_reason:
         structured["truncated"] = True
-        structured["truncation_reason"] = f"max_total_matches ({max_total_matches}) reached"
+        structured["truncation_reason"] = budget.truncation_reason
 
     # --- Format output through ResponseFormatter pipeline ---
     if format == "structured":
@@ -1023,6 +1129,9 @@ async def search(
         }
         if structured.get("files_skipped"):
             compact["skipped"] = structured["files_skipped"]
+        if budget.truncation_reason:
+            compact["truncated"] = True
+            compact["truncation_reason"] = budget.truncation_reason
         if output_mode == "files_with_matches":
             compact["file_list"] = structured.get("files", [])
         elif output_mode == "count":
