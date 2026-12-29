@@ -1,9 +1,13 @@
 """Tests for tools/search.py Phase 2 features: context lines, multiline, binary detection."""
 
+import asyncio
+import importlib
 import re
 import tempfile
 import textwrap
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,6 +26,8 @@ from scribe_mcp.tools.search import (
     _truncate_line,
     MAX_LINE_LENGTH,
 )
+
+search_module = importlib.import_module("scribe_mcp.tools.search")
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +283,171 @@ class TestIterateFiles:
         )
 
         assert hidden_file in files
+
+
+@pytest.fixture
+def search_repo(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(
+        search_module.server_module, "get_execution_context",
+        lambda: SimpleNamespace(repo_root=repo),
+    )
+    return repo
+
+
+def _write_fixture_files(root, relative_paths):
+    for relative_path in relative_paths:
+        target = root / relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("fixture needle\n", encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_prunes_managed_worktrees_before_enumeration(search_repo, monkeypatch):
+    retained = {".hidden/setup.txt", ".council/settings.txt", "src/worktrees/ordinary.txt"}
+    nested_file = ".council/worktrees/first/src/file.txt"
+    _write_fixture_files(search_repo, [*retained, nested_file, ".council/worktrees/second/src/file.txt"])
+    visited = []
+    scandir = search_module.os.scandir
+
+    def record_scandir(path):
+        visited.append(Path(path))
+        return scandir(path)
+
+    monkeypatch.setattr(search_module.os, "scandir", record_scandir)
+    result = await search_module.search(
+        agent="test", pattern="absent", format="structured",
+    )
+    assert result["files_searched"] == len(retained)
+    assert result["total_matches"] == 0
+    assert "truncated" not in result
+    assert search_repo / ".council" / "worktrees" not in visited
+
+    result = await search_module.search(
+        agent="test", pattern="needle", output_mode="files_with_matches", format="structured",
+    )
+    assert set(result["files"]) == retained
+    result = await search_module.search(
+        agent="test", path=".council/worktrees/first", pattern="needle",
+        output_mode="files_with_matches", format="structured",
+    )
+    assert result["files"] == [nested_file]
+
+
+@pytest.mark.asyncio
+async def test_search_does_not_open_escaping_or_denied_symlinks(search_repo, monkeypatch):
+    outside = search_repo.parent / "outside.txt"
+    outside.write_text("fixture needle\n", encoding="utf-8")
+    _write_fixture_files(search_repo, ["allowed.txt", ".env"])
+    (search_repo / "outside-link.txt").symlink_to(outside)
+    (search_repo / "denied-link.txt").symlink_to(".env")
+    (search_repo / "inside-link.txt").symlink_to("allowed.txt")
+    (search_repo / "outside-dir").symlink_to(search_repo.parent, target_is_directory=True)
+    checked = []
+    sniff = search_module._is_binary_content
+
+    def record_sniff(path):
+        checked.append(path)
+        return sniff(path)
+
+    monkeypatch.setattr(search_module, "_is_binary_content", record_sniff)
+    result = await search_module.search(
+        agent="test", pattern="needle", output_mode="files_with_matches", format="structured",
+    )
+    assert set(result["files"]) == {"allowed.txt", "inside-link.txt"}
+    assert set(checked) == {search_repo / "allowed.txt"}
+    result = await search_module.search(
+        agent="test", path="outside-link.txt", pattern="needle", format="structured",
+    )
+    assert result["ok"] is False
+
+
+@pytest.mark.asyncio
+async def test_scan_entry_budget_applies_before_glob_filter(search_repo, monkeypatch):
+    _write_fixture_files(search_repo, ["first.txt", "second.txt", "third.txt"])
+    monkeypatch.setattr(search_module, "_SCAN_ENTRY_LIMIT", 2)
+    result = await search_module.search(
+        agent="test", pattern="absent", glob="*.unmatched", format="structured",
+    )
+    assert result["files_searched"] == 0
+    assert result["total_matches"] == 0
+    assert result["truncated"] is True
+    assert result["truncation_reason"] == "search scan entry limit reached"
+
+
+@pytest.mark.asyncio
+async def test_scan_byte_budget_is_reported_in_compact_output(search_repo, monkeypatch):
+    _write_fixture_files(search_repo, ["first.txt"])
+    monkeypatch.setattr(search_module, "_SCAN_BYTE_LIMIT", 10)
+
+    def unexpected_sniff(path):
+        pytest.fail(f"Opened a file beyond the scan byte budget: {path}")
+
+    monkeypatch.setattr(search_module, "_is_binary_content", unexpected_sniff)
+    result = await search_module.search(agent="test", pattern="absent", format="compact")
+    assert result["matches"] == 0
+    assert result["truncated"] is True
+    assert result["truncation_reason"] == "search scan byte limit reached"
+
+
+@pytest.mark.asyncio
+async def test_scan_timeout_returns_honest_partial_results(search_repo, monkeypatch):
+    _write_fixture_files(search_repo, ["first.txt", "second.txt", "third.txt"])
+    sample = 0.0
+    monkeypatch.setattr(search_module, "monotonic", lambda: sample)
+    search_file = search_module._search_file
+
+    def advance_clock(*args, **kwargs):
+        nonlocal sample
+        matches = search_file(*args, **kwargs)
+        sample = search_module._SCAN_TIMEOUT_SECONDS
+        return matches
+
+    monkeypatch.setattr(search_module, "_search_file", advance_clock)
+    result = await search_module.search(agent="test", pattern="needle", format="structured")
+    assert result["files_searched"] == 1
+    assert result["total_matches"] == 1
+    assert result["truncated"] is True
+    assert result["truncation_reason"] == "search scan time limit reached"
+
+
+@pytest.mark.asyncio
+async def test_slow_search_leaves_loop_responsive_and_stops_after_cancel(search_repo, monkeypatch):
+    _write_fixture_files(search_repo, ["first.txt", "second.txt", "third.txt"])
+    loop = asyncio.get_running_loop()
+    search_started = asyncio.Event()
+    scan_finished = asyncio.Event()
+    release_read = Event()
+    files_opened = []
+    iterate_files = search_module._iterate_files
+    search_file = search_module._search_file
+
+    def observe_scan(*args, **kwargs):
+        try:
+            yield from iterate_files(*args, **kwargs)
+        finally:
+            loop.call_soon_threadsafe(scan_finished.set)
+
+    def slow_read(path, *args, **kwargs):
+        files_opened.append(path)
+        loop.call_soon_threadsafe(search_started.set)
+        assert release_read.wait(timeout=2), "peer could not run while the search worker was blocked"
+        return search_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(search_module, "_iterate_files", observe_scan)
+    monkeypatch.setattr(search_module, "_search_file", slow_read)
+    active = asyncio.create_task(search_module.search(agent="test", pattern="absent", format="structured"))
+    try:
+        await asyncio.wait_for(search_started.wait(), timeout=2)
+        assert not active.done()
+        active.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(active, timeout=1)
+    finally:
+        release_read.set()
+    await asyncio.wait_for(scan_finished.wait(), timeout=2)
+    assert len(files_opened) == 1
 
 
 # ---------------------------------------------------------------------------

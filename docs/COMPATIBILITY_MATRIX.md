@@ -1,7 +1,9 @@
 # Compatibility Matrix
 
-Updated: **2026-12-28**
-Release framing: **2.15.45 SQLite first-start maintenance candidate, retaining the MCP SDK v2 baseline**
+Updated: **2026-12-29**
+Release framing: **2.15.46 bounded repository search maintenance candidate, retaining the MCP SDK v2 baseline**
+
+`2.15.46` skips nested Council-managed worktree containers during broad searches and allows explicit search of a permitted checkout. Search scans run off the MCP loop and report truncation when they reach a scan limit. Public arguments, matching modes, pagination and SDK support are retained. Package verification, live adoption and publication remain pending.
 
 `2.15.45` lets several processes start at once on a new SQLite file. Public actions, arguments, result codes, tables, settings and SDK support are retained, and PostgreSQL is not affected. Checked on Linux only. Package verification, live adoption and publication remain pending.
 
@@ -60,7 +62,7 @@ The carried maintenance line rejects hollow `append_entry` payloads before any w
 
 It adds one new governed repair-planning capability and continues to carry the prior in-line capabilities: fast same-binding `set_project` reuse, queryable tool runtime telemetry, append/read timing surfaces, physical/logical reconciliation diagnostics, managed-doc case-report path repairs, unified create contract with anchored sections payload, structured error remediation envelopes, session write-authority contract, logging-never-blocked healing, agent-ready quality-check output, bulk quality checks, and Scribe write-barrier safety:
 
-- **Core package version:** `scribe-mcp==2.15.45` (SQLite first-start maintenance candidate)
+- **Core package version:** `scribe-mcp==2.15.46` (bounded repository search maintenance candidate)
 - **Python / SDK support:** Python `>=3.11`; `mcp>=2.0.0,<3.0`
 - **Historical SDK migration candidate closure:** `mcp==2.0.0`, `mcp-types==2.0.0`, `httpx2==2.5.0`
 - **Wire policy:** modern `2026-07-28` by default; named legacy `mcp==1.26.0` / `2025-11-25` only
@@ -76,6 +78,7 @@ It adds one new governed repair-planning capability and continues to carry the p
 
 | Core (`scribe-mcp`) | Status | Intended use |
 | --- | --- | --- |
+| `2.15.46` | Source candidate | Keeps broad search out of nested Council-managed worktrees and off the MCP loop. Scan limits report partial results. |
 | `2.15.45` | Source candidate | Lets several processes start at once on a new SQLite file, project registry included; reviews passed; package/live/publication pending. |
 | `2.15.44` | Source candidate | Runs the PostgreSQL schema setup once per storage instance instead of with every tool-call log entry; reviews passed; package/live/publication pending. |
 | `2.15.43` | Source candidate | Installs `pg_trgm` where the starting role and other Scribe schemas can use it; reviews passed; package/live/publication pending. |

@@ -45,7 +45,11 @@ Scribe turns that into a tighter loop:
 
 ## Maintenance candidate
 
-Maintenance candidate: `scribe-mcp 2.15.45` · Updated: `2026-12-28`
+Maintenance candidate: `scribe-mcp 2.15.46` · Updated: `2026-12-29`
+
+Repository search now skips nested `.council/worktrees` checkouts and runs in a separate worker so other MCP requests can proceed. To search an authorized checkout, pass its path explicitly. When a scan returns `truncated`, narrow `path` or `glob` and run it again.
+
+### Retained 2.15.45 evidence
 
 On SQLite, several Scribe processes can now start at the same time on a database file that does not exist yet. Before, most of them failed with `duplicate column name` or `database is locked`, and some started without their project registry and did not say so. A process now accepts a column that another one has just added and waits a bounded time for the switch to WAL. If the project registry still cannot be opened, the log says why. PostgreSQL is not affected.
 
