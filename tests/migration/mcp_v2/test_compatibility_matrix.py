@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import re
 import subprocess
 import time
 import urllib.request
@@ -446,5 +447,9 @@ def test_source_rollback_shadow_restores_prior_dependency_without_mutating_workt
     assert (mcp_v2_repo_root / "src/scribe_mcp/mcp_adapter.py").is_file()
     assert 'legacy_revisions: tuple[str, ...] = ("2025-11-25",)' in current_adapter
     assert all("2025-11-25" in content for content in readback)
-    assert all("2025-06-18" not in content for content in readback)
+    # The one place that may name it is the opt-in trusted-proxy section; it is not a supported posture.
+    general = [
+        re.sub(r"(?ms)^## Trusted-proxy identity$.*?(?=^## )", "", content) for content in readback
+    ]
+    assert all("2025-06-18" not in content for content in general)
     assert "mode=\"auto\"" not in current

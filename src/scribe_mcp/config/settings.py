@@ -324,6 +324,8 @@ class Settings:
     transport_max_request_bytes: int = 4 * 1024 * 1024
     transport_request_timeout_seconds: float = 30.0
     transport_legacy_enabled: bool = True
+    # Trusted-proxy mode for /mcp. See docs/REMOTE_CLIENT.md.
+    transport_trust_asserted_identity: bool = False
 
     def resolve_outside_repo_read_policy(
         self,
@@ -455,6 +457,9 @@ class Settings:
             float(os.environ.get("SCRIBE_TRANSPORT_REQUEST_TIMEOUT_SECONDS", "30")),
         )
         transport_legacy_enabled = _bool_env("SCRIBE_TRANSPORT_LEGACY_ENABLED", True)
+        transport_trust_asserted_identity = _bool_env(
+            "SCRIBE_TRANSPORT_TRUST_ASSERTED_IDENTITY", False
+        )
         allow_outside_repo_reads = _bool_env(
             "SCRIBE_ALLOW_OUTSIDE_REPO_READS",
             _bool_env("SCRIBE_ALLOW_CROSS_REPO_READS", False),
@@ -625,6 +630,7 @@ class Settings:
             transport_max_request_bytes=transport_max_request_bytes,
             transport_request_timeout_seconds=transport_request_timeout_seconds,
             transport_legacy_enabled=transport_legacy_enabled,
+            transport_trust_asserted_identity=transport_trust_asserted_identity,
         )
 
 

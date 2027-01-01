@@ -194,12 +194,6 @@ async def get_session_by_transport(
             SELECT session_id, transport_session_id, agent_id, repo_root, mode
             FROM scribe_sessions
             WHERE transport_session_id = ?
-              AND EXISTS (
-                  SELECT 1
-                  FROM agent_sessions
-                  WHERE agent_sessions.session_id = scribe_sessions.session_id
-                    AND (agent_sessions.expires_at IS NULL OR agent_sessions.expires_at > CURRENT_TIMESTAMP)
-              )
             ORDER BY last_active_at DESC
             LIMIT 2
         )

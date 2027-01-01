@@ -48,6 +48,8 @@ class ApplicationIdentity:
     transport: str
     expires_at: datetime
     revoked: bool = False
+    # Set only by trusted-proxy ingress: the author this session writes as.
+    asserted_agent: Optional[str] = None
     application_handle: Optional[str] = dataclass_field(
         default=None,
         repr=False,
@@ -195,6 +197,25 @@ def resolve_application_identity(
     if identity.protocol_era is not era or identity.transport != normalized_transport:
         raise ValueError("Scribe application handle scope mismatch")
     return identity
+
+
+def asserted_application_identity(
+    *, session: str, agent: str, protocol_era: ProtocolEra, transport: str
+) -> ApplicationIdentity:
+    """Identity named by an authenticated trusted proxy.
+
+    The key depends only on the session name, so a session keeps its project
+    binding across server restarts and token changes. Nothing is registered in
+    memory. Callers must authenticate the request before using this.
+    """
+    return ApplicationIdentity(
+        identity_key=hashlib.sha256(f"asserted\0{session}".encode("utf-8")).hexdigest(),
+        principal_id="asserted-by-proxy",
+        protocol_era=protocol_era,
+        transport=transport,
+        expires_at=datetime.now(timezone.utc) + _APPLICATION_IDENTITY_TTL,
+        asserted_agent=agent,
+    )
 
 
 def revoke_application_identity(identity_key: str) -> bool:
