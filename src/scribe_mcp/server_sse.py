@@ -54,6 +54,7 @@ from scribe_mcp.mcp_adapter import MCPCompatibilityPolicy, ProtocolEra
 from scribe_mcp.server import app, _startup, _shutdown
 from scribe_mcp.shared.execution_context import (
     ApplicationIdentity,
+    asserted_application_identity,
     resolve_application_identity,
 )
 from scribe_mcp.state.agent_manager import SessionLeaseExpired
@@ -74,6 +75,12 @@ DOWNGRADE_REASONS: frozenset[str] = frozenset(
     {"explicit_legacy_mode", "recognized_legacy_endpoint"}
 )
 _APPLICATION_HANDLE_HEADER = "scribe-application-handle"
+_ASSERTED_SESSION_HEADER = "scribe-asserted-session"
+_ASSERTED_AGENT_HEADER = "scribe-asserted-agent"
+_ASSERTED_VALUE_MAX_CHARS = 200
+# Accepted on /mcp only in trusted-proxy mode: clients there that cannot yet
+# speak the default revision. The SDK serves their handshake statelessly.
+_PROXIED_REVISIONS: tuple[str, ...] = ("2025-06-18", "2025-11-25")
 _INGRESS_PRINCIPAL_SECRET = secrets.token_bytes(32)
 
 
@@ -244,6 +251,7 @@ def _protocol_rejection(
     payload: Any | None,
     *,
     legacy_enabled: bool,
+    proxied_revisions: tuple[str, ...] = (),
 ) -> JSONResponse | None:
     path = request.url.path
     modern_path = path.rstrip("/") == _MODERN_PATH
@@ -306,7 +314,8 @@ def _protocol_rejection(
             message="Legacy HTTP compatibility is disabled",
             reason_code="legacy_transport_disabled",
         )
-    if any(revision != expected for revision in supplied):
+    accepted = {expected, *(proxied_revisions if modern_path else ())}
+    if any(revision not in accepted for revision in supplied):
         if modern_path:
             return _typed_mcp_rejection(
                 request,
@@ -327,6 +336,23 @@ def _protocol_rejection(
     return None
 
 
+def _asserted_identity_headers(request: Request) -> tuple[str, str] | None:
+    """Return (session, agent), None when neither is sent, and raise when malformed."""
+    sessions = request.headers.getlist(_ASSERTED_SESSION_HEADER)
+    agents = request.headers.getlist(_ASSERTED_AGENT_HEADER)
+    if not sessions and not agents:
+        return None
+    if len(sessions) != 1 or len(agents) != 1:
+        raise ValueError("Send Scribe-Asserted-Session and Scribe-Asserted-Agent once each")
+    values = (sessions[0].strip(), agents[0].strip())
+    for value in values:
+        if not value or len(value) > _ASSERTED_VALUE_MAX_CHARS or not value.isprintable():
+            raise ValueError("Asserted session and agent must be short printable text")
+    if any(character in values[1] for character in "[]|"):
+        raise ValueError("Asserted agent must not contain [ ] or |")
+    return values
+
+
 def _request_principal(expected_auth_token: str) -> str:
     digest = hmac.new(
         _INGRESS_PRINCIPAL_SECRET,
@@ -345,6 +371,7 @@ class TransportAuthMiddleware(BaseHTTPMiddleware):
         self._max_request_bytes = settings.transport_max_request_bytes
         self._request_timeout_seconds = settings.transport_request_timeout_seconds
         self._legacy_enabled = settings.transport_legacy_enabled
+        self._trust_asserted_identity = settings.transport_trust_asserted_identity
 
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
@@ -421,6 +448,7 @@ class TransportAuthMiddleware(BaseHTTPMiddleware):
             request,
             payload,
             legacy_enabled=self._legacy_enabled,
+            proxied_revisions=_PROXIED_REVISIONS if self._trust_asserted_identity else (),
         )
         if protocol_rejection is not None:
             return protocol_rejection
@@ -439,8 +467,19 @@ class TransportAuthMiddleware(BaseHTTPMiddleware):
             and _tool_is_local_operator_only(tool_name)
         ):
             return _local_operator_tool_blocked_response(tool_name)
+        asserted = None
+        if self._trust_asserted_identity and path.rstrip("/") == _MODERN_PATH:
+            try:
+                asserted = _asserted_identity_headers(request)
+            except ValueError as exc:
+                return _typed_ingress_response(
+                    status_code=400,
+                    error_type="InvalidApplicationIdentity",
+                    message=str(exc),
+                    reason_code="asserted_identity_invalid",
+                )
         requires_handle = path.rstrip("/") == _MODERN_PATH and method == "tools/call"
-        if requires_handle and not supplied_handle:
+        if requires_handle and not supplied_handle and asserted is None:
             return _typed_ingress_response(
                 status_code=401,
                 error_type="ApplicationIdentityRequired",
@@ -448,13 +487,22 @@ class TransportAuthMiddleware(BaseHTTPMiddleware):
                 reason_code="application_handle_required",
             )
         try:
-            identity = resolve_application_identity(
-                principal_id=_request_principal(self._expected_auth_token),
-                protocol_era=era,
-                transport=transport,
-                supplied_handle=supplied_handle,
-                connection_id="authenticated-http-ingress" if supplied_handle is None else None,
-            )
+            if asserted is not None:
+                supplied_handle = None
+                identity = asserted_application_identity(
+                    session=asserted[0],
+                    agent=asserted[1],
+                    protocol_era=era,
+                    transport=transport,
+                )
+            else:
+                identity = resolve_application_identity(
+                    principal_id=_request_principal(self._expected_auth_token),
+                    protocol_era=era,
+                    transport=transport,
+                    supplied_handle=supplied_handle,
+                    connection_id="authenticated-http-ingress" if supplied_handle is None else None,
+                )
         except (TypeError, ValueError) as exc:
             return _typed_ingress_response(
                 status_code=401,

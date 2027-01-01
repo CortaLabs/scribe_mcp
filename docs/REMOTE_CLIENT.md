@@ -40,6 +40,7 @@ MCP Python SDK v2 and the wire protocol are separate version axes. The Scribe se
 - Treat `SCRIBE_TRANSPORT_AUTH_TOKEN` as an **operator-root credential**, not a scoped multi-user token. It grants the operator trust boundary access to every remotely permitted Scribe action.
 - Apply the same Origin validation, authentication, request limits, and remote-tool authorization to `/mcp`, `/sse`, and `/messages/`; only `/health` is anonymous.
 - Never derive authorization from an MCP session ID, agent label, `clientInfo`, request ID, capability, or caller-selected identifier.
+  The one exception is [trusted-proxy identity](#trusted-proxy-identity), which is off unless the operator turns it on.
 - Never silently downgrade a failed modern request. Authentication, authorization, protocol, transport, capability, timeout, TLS, and malformed-request failures stay failures. Legacy mode is entered only by explicit compatibility policy or a recognized legacy endpoint.
 - Legacy HTTP session continuity is supported only by the current single-worker, sticky-process deployment. Unknown-session and wrong-worker requests fail before dispatch; adding workers does not create a supported shared-session configuration.
 - `0.0.0.0` guidance is only for managed deployments with explicit auth and private network controls.
@@ -57,6 +58,42 @@ Retire `/sse`, `/messages/`, protocol `2025-11-25`, and the `mcp==1.26.0` client
 - modern and legacy tool schemas/results have passed the final parity gate
 - Origin, bearer-auth, isolation, and malformed-no-fallback checks pass
 - the source compatibility policy, public docs, and release notes are changed together
+
+## Trusted-proxy identity
+
+`SCRIBE_TRANSPORT_TRUST_ASSERTED_IDENTITY=1` (default off) lets one proxy that holds the transport token say
+which of its sessions each `/mcp` request belongs to, and who that session writes as. Use it only when the
+proxy is the sole holder of the token and the clients behind it cannot reach the server or read the token.
+
+The proxy adds both headers to every request, and removes any its clients sent:
+
+- `Scribe-Asserted-Session`: a stable name for the session, at most 200 printable characters
+- `Scribe-Asserted-Agent`: the author to record, same limits, without `[`, `]` or `|`
+
+What changes while it is on:
+
+- No `Scribe-Application-Handle` is needed. A session's project binding depends only on its asserted name,
+  so it survives a server restart and a token change.
+- The asserted agent is recorded as the author. `agent_id`, `author`, per-item `agent` values and the
+  `agent`, `agent_id`, `author`, `created_by`, `maintained_by`, `researcher` and `reporter` fields of
+  `manage_docs` metadata and frontmatter cannot replace it, in every step of a `batch` too. A caller that
+  types a different `agent` name is recorded as `asserted (typed: name)`, because
+  several agents can share one session (for example a lead and its subagents). The typed name also keeps
+  their project bindings apart. Search filters (`agents`, `filter`) are unchanged.
+- A session that has not bound a project cannot reach one by naming it; it must run `set_project` first.
+  `set_project` itself is not restricted: any session may choose any project.
+- `/mcp` also accepts protocol revisions `2025-06-18` and `2025-11-25`, with or without the headers.
+- Otherwise a request without the two headers needs an application handle, as when the setting is off.
+
+The transport token stays an operator-root credential. Whoever holds it can name any session and any author,
+and can use every REST endpoint, which this setting does not touch. The server accepts a session name it has
+never seen and treats it as a new, unbound session. Handing the token to the server through the environment
+leaves it readable in `/proc/<pid>/environ` to processes of the same user; `run_sse(auth_token=...)` with the
+token read from standard input avoids that.
+
+With SQLite, as with PostgreSQL, a session keeps its project until it is ended or bound anew.
+
+Limits: the server handles tool calls one at a time in one process, so many simultaneous calls queue.
 
 ## Output safety and redaction
 

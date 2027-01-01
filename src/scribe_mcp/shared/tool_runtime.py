@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
+import json
 import inspect
 import os
 import logging
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, Mapping, MutableMapping, Optional, Set, cast
@@ -63,6 +66,8 @@ def _resolve_runtime_application_identity(app: Any) -> Optional[ApplicationIdent
 
     raw_era = _trusted_request_attribute(app, "protocol_era")
     attached = _trusted_request_attribute(app, "application_identity")
+    if isinstance(attached, ApplicationIdentity) and attached.asserted_agent:
+        return attached
     if raw_era is None and isinstance(attached, ApplicationIdentity):
         raw_era = attached.protocol_era
     if raw_era is None:
@@ -634,6 +639,102 @@ async def _dispatch_post_read_hooks(
         logger.warning("Generic post_read bridge hooks failed (fail-open): %s", exc)
 
 
+_ASSERTED_TYPED_NAME_MAX_CHARS = 64
+# (asserted agent, typed name) of the proxied call being served, else None.
+_ASSERTED_CALLER: ContextVar[Optional[tuple[str, Any]]] = ContextVar(
+    "scribe_asserted_caller", default=None
+)
+# Fields of manage_docs metadata and frontmatter that say who wrote a document.
+_AUTHOR_FIELDS = ("agent", "author", "created_by", "maintained_by")
+
+
+def _asserted_author(asserted: str, typed: Any) -> str:
+    """The author to record: the asserted name, marked when the caller typed another.
+
+    Several agents can share one proxied session (a lead and its subagents), so a
+    different typed name must stay visible wherever the author is shown.
+    """
+    text = "".join(
+        character for character in str(typed or "") if character.isprintable() and character not in "[]|()"
+    ).strip()[:_ASSERTED_TYPED_NAME_MAX_CHARS]
+    if not text or text == asserted:
+        return asserted
+    return f"{asserted} (typed: {text})"
+
+
+def metadata_as_asserted(metadata: Any, author: Any) -> Any:
+    """manage_docs takes a document's author from metadata, not from ``agent``.
+
+    Called where every manage_docs call passes, after its metadata has been
+    parsed and its keys cleaned. Unchanged unless a trusted proxy named the
+    author of the current call.
+    """
+    if _ASSERTED_CALLER.get() is None:
+        return metadata
+    result = {
+        key: value
+        for key, value in (metadata or {}).items()
+        if key not in _AUTHOR_FIELDS
+    }
+    result["agent_id"] = author
+    # Templates print these two as the writer of the document.
+    result["researcher"] = result["reporter"] = author
+    if isinstance(result.get("frontmatter"), dict):
+        result["frontmatter"] = {
+            key: value
+            for key, value in result["frontmatter"].items()
+            if str(key).strip() not in (*_AUTHOR_FIELDS, "agent_id")
+        }
+    return result
+
+
+def record_batch_step_as_asserted(operation: Dict[str, Any]) -> None:
+    """Name the author of one manage_docs batch step.
+
+    Steps call manage_docs directly and so never pass the tool dispatcher. Does
+    nothing unless a trusted proxy named the author of the current call.
+    """
+    caller = _ASSERTED_CALLER.get()
+    if caller is None:
+        return
+    asserted, typed = caller
+    typed = operation.get("agent") or typed
+    _record_as_asserted("manage_docs", operation, asserted, typed)
+    operation["agent"] = _asserted_author(asserted, typed)
+
+
+def _record_as_asserted(
+    name: str, call_arguments: Dict[str, Any], asserted: str, typed: Any
+) -> None:
+    """Replace every place a caller can choose the recorded author.
+
+    ``agents`` and ``filter`` are search filters and are left alone.
+    """
+    if "agent" in call_arguments:
+        call_arguments["agent"] = _asserted_author(asserted, typed)
+    if "author" in call_arguments:
+        call_arguments["author"] = _asserted_author(asserted, call_arguments["author"] or typed)
+    call_arguments.pop("agent_id", None)
+    # A caller-supplied config object could carry agent or agent_id of its own.
+    if name in ("append_entry", "append_event"):
+        call_arguments.pop("config", None)
+    for key in ("items", "items_list"):
+        items = call_arguments.get(key)
+        encoded = isinstance(items, str)
+        if encoded:
+            try:
+                items = json.loads(items)
+            except ValueError:
+                continue
+        if isinstance(items, list):
+            items = [
+                {**item, "agent": _asserted_author(asserted, item.get("agent") or typed)}
+                if isinstance(item, dict) else item
+                for item in items
+            ]
+            call_arguments[key] = json.dumps(items) if encoded else items
+
+
 async def execute_tool_call(
     *,
     name: str,
@@ -695,6 +796,17 @@ async def execute_tool_call(
             current_context = None
 
     application_identity = _resolve_runtime_application_identity(app)
+    asserted_agent = application_identity.asserted_agent if application_identity is not None else None
+    if asserted_agent:
+        # Nothing the caller says about its own scope counts in this mode. The
+        # typed name only separates the agents sharing this one session.
+        context_payload = {"public_release": public_release, "scope_provenance": {}}
+        application_identity = dataclasses.replace(
+            application_identity,
+            identity_key=_actor_scoped_transport_session_id(
+                application_identity.identity_key, arguments.get("agent")
+            ),
+        )
 
     if public_release:
         caller_claims = _collect_public_release_session_claims(
@@ -957,6 +1069,18 @@ async def execute_tool_call(
                     _set_scope_provenance(context_payload, field="project_name", label="verified")
                     _set_scope_provenance(context_payload, field="repo_root", label="verified")
 
+        # A proxied session that never bound a project may not reach one by name.
+        if (
+            asserted_agent
+            and name != "set_project"
+            and context_payload.get("session_binding") is None
+            and (explicit_project or call_arguments.get("project_name"))
+        ):
+            raise ValueError(
+                f"Tool '{name}' cannot name a project before this session has bound one: "
+                "run set_project first."
+            )
+
         current_repo_root_provenance = (
             (context_payload.get("scope_provenance") or {}).get("repo_root")
             if isinstance(context_payload.get("scope_provenance"), dict)
@@ -1212,6 +1336,12 @@ async def execute_tool_call(
     if is_read_tool:
         read_hook_context = _build_read_hook_context(name, arguments)
         await _dispatch_pre_read_hooks(arguments.get("path"), read_hook_context)
+
+    _ASSERTED_CALLER.set((asserted_agent, arguments.get("agent")) if asserted_agent else None)
+    if asserted_agent:
+        if _accepts_keyword_argument(func, "author"):
+            call_arguments.setdefault("author", None)
+        _record_as_asserted(name, call_arguments, asserted_agent, arguments.get("agent"))
 
     try:
         result = func(**call_arguments)
