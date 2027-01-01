@@ -326,6 +326,8 @@ class Settings:
     transport_legacy_enabled: bool = True
     # Trusted-proxy mode for /mcp. See docs/REMOTE_CLIENT.md.
     transport_trust_asserted_identity: bool = False
+    # A file holding the transport token. File tools never return it.
+    transport_token_file: Optional[str] = None
 
     def resolve_outside_repo_read_policy(
         self,
@@ -347,6 +349,9 @@ class Settings:
             and auth_required
             and auth_configured
         )
+        # Behind a trusted proxy the clients are not the operator.
+        if transport != "stdio" and self.transport_trust_asserted_identity:
+            trusted_runtime = False
         return {
             "transport": transport,
             "bind_host": bind_host,
@@ -631,6 +636,7 @@ class Settings:
             transport_request_timeout_seconds=transport_request_timeout_seconds,
             transport_legacy_enabled=transport_legacy_enabled,
             transport_trust_asserted_identity=transport_trust_asserted_identity,
+            transport_token_file=_optional_env("SCRIBE_TRANSPORT_TOKEN_FILE"),
         )
 
 
