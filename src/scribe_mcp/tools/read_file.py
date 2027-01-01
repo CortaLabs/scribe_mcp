@@ -23,20 +23,11 @@ from scribe_mcp.shared.execution_context import ExecutionContext
 from scribe_mcp.shared.logging_utils import compose_log_line, default_status_emoji, resolve_logging_context
 from scribe_mcp.utils.files import append_line
 from scribe_mcp.utils.frontmatter import parse_frontmatter
+from scribe_mcp.utils.path_denylist import denylist as path_denylist
 from scribe_mcp.utils.path_denylist import is_folder_rule, matches_folder_rule
 from scribe_mcp.utils.sentinel_logs import append_sentinel_event
 from scribe_mcp.utils.response import default_formatter
 
-
-_DEFAULT_DENYLIST = [
-    ".env",
-    ".git/",
-    ".scribe/registry/",
-    "~/.ssh",
-    "/etc",
-    "/proc",
-    "/sys",
-]
 
 _CHUNK_LINES = 200
 _CHUNK_MAX_BYTES = 131072
@@ -217,6 +208,9 @@ def _matches_any(path_str: str, patterns: Iterable[str]) -> bool:
         if _pattern_is_glob(normalized):
             if fnmatch(path_posix, normalized) or fnmatch(f"/{path_posix}", normalized):
                 return True
+            # A pattern without a slash also names any single part of the path.
+            if "/" not in normalized and any(fnmatch(part, normalized) for part in parts):
+                return True
             continue
         if "/" in normalized:
             if normalized in path_posix:
@@ -250,7 +244,7 @@ def _enforce_path_policy(
     allow_outside_repo: bool = False,
 ) -> Optional[str]:
     config = _load_sentinel_config(repo_root)
-    denylist = _normalize_patterns(config.get("denylist")) or list(_DEFAULT_DENYLIST)
+    denylist = path_denylist(str(path), _normalize_patterns(config.get("denylist")))
 
     abs_path = str(path)
     try:
