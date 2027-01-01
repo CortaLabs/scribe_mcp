@@ -6,6 +6,9 @@ and load per-repository configuration, making it a true drop-in MCP solution.
 
 from __future__ import annotations
 
+import copy
+from functools import lru_cache
+
 import logging
 import shutil
 import yaml
@@ -130,19 +133,26 @@ def _sanitize_repo_config_data(data: Dict[str, Any], source_label: str) -> Dict[
     return cleaned
 
 
+@lru_cache(maxsize=256)
+def _parse_config_text(text: str, is_yaml: bool) -> Any:
+    """Parsing YAML is slow and every append reads the config, so parse each text once.
+
+    Keyed on the text itself, so an edited file is always parsed again.
+    """
+    if is_yaml:
+        return yaml.safe_load(text) or {}
+    import json
+
+    return json.loads(text)
+
+
 def _load_structured_config(path: Path) -> Dict[str, Any]:
     """Load yaml/json config data from a path, returning a dict or empty dict."""
     if not path.exists():
         return {}
     try:
-        if path.suffix in [".yaml", ".yml"]:
-            with open(path, "r", encoding="utf-8") as handle:
-                data = yaml.safe_load(handle) or {}
-        else:
-            import json
-
-            with open(path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
+        with open(path, "r", encoding="utf-8") as handle:
+            data = copy.deepcopy(_parse_config_text(handle.read(), path.suffix in [".yaml", ".yml"]))
         if isinstance(data, dict):
             return data
         return {}
