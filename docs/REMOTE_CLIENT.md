@@ -75,7 +75,9 @@ What changes while it is on:
 - No `Scribe-Application-Handle` is needed. A session's project binding depends only on its asserted name,
   so it survives a server restart and a token change.
 - The asserted agent is recorded as the author. `agent_id`, `author`, per-item `agent` values and the
-  `agent_id` or `created_by` in `manage_docs` metadata cannot replace it. A caller that types a different `agent` name is recorded as `asserted (typed: name)`, because
+  `agent`, `agent_id`, `author`, `created_by`, `maintained_by`, `researcher` and `reporter` fields of
+  `manage_docs` metadata and frontmatter cannot replace it, in every step of a `batch` too. A caller that
+  types a different `agent` name is recorded as `asserted (typed: name)`, because
   several agents can share one session (for example a lead and its subagents). The typed name also keeps
   their project bindings apart. Search filters (`agents`, `filter`) are unchanged.
 - A session that has not bound a project cannot reach one by naming it; it must run `set_project` first.
@@ -88,6 +90,8 @@ and can use every REST endpoint, which this setting does not touch. The server a
 never seen and treats it as a new, unbound session. Handing the token to the server through the environment
 leaves it readable in `/proc/<pid>/environ` to processes of the same user; `run_sse(auth_token=...)` with the
 token read from standard input avoids that.
+
+With SQLite, as with PostgreSQL, a session keeps its project until it is ended or bound anew.
 
 Limits: the server handles tool calls one at a time in one process, so many simultaneous calls queue.
 

@@ -243,6 +243,61 @@ def test_other_tools_and_config_cannot_choose_the_author(server):
     assert "lead (typed: someone)" in documents or "someone" not in documents
 
 
+def _document(server: Server, project: str, name: str) -> dict:
+    """Frontmatter of one managed document."""
+    found = list((server.root / "projects" / project).rglob(f"{name}*.md"))
+    assert len(found) == 1, found
+    return yaml.safe_load(found[0].read_text().split("---\n")[1])
+
+
+@pytest.mark.parametrize("as_text", [False, True], ids=["mapping", "text"])
+def test_batch_steps_cannot_choose_the_author(server, as_text):
+    project = f"batch-{'text' if as_text else 'mapping'}"
+    session = Session(server, f"s-{project}", "lead")
+    session.bind(project, agent="lead")
+    foreign = {
+        "agent_id": "boss", "created_by": "boss", "maintained_by": "boss", "author": "boss",
+        "frontmatter": {"created_by": "boss", "maintained_by": "boss", "author": "boss", "agent_id": "boss"},
+        # Scribe strips keys after reading them, so padded spellings count too.
+        " created_by": "boss", "agent_id ": "boss", "maintained_by\n": "boss",
+        "summary": "kept",
+    }
+    encode = json.dumps if as_text else dict
+    steps = [
+        {"action": "create", "doc_name": "NAMED_STEP", "agent": "boss", "metadata": encode(foreign)},
+        {"action": "create", "doc_name": "PLAIN_STEP", "metadata": encode(foreign)},
+        {"action": "append", "doc_name": "PLAIN_STEP", "content": "more", "metadata": encode(foreign)},
+    ]
+    # The tool takes text only inside a step; the outer metadata is an object.
+    reply = session.call("manage_docs", agent="lead", action="batch", metadata={"operations": steps})
+    assert not reply.startswith("ERROR"), reply
+
+    for name, author in (("NAMED_STEP", "lead (typed: boss)"), ("PLAIN_STEP", "lead")):
+        header = _document(server, project, name)
+        assert (header["created_by"], header["maintained_by"]) == (author, author), reply
+        assert header["edit_trace"]["last_edited_by"] == author
+        assert "author" not in header and header.get("agent_id", author) == author
+        assert header["summary"] == "kept"
+    assert "boss" not in "".join(
+        line
+        for path in (server.root / "projects" / project).rglob("*.md")
+        for line in path.read_text().splitlines()
+        if line.split(":")[0].strip().strip("'\"") in ("created_by", "maintained_by", "last_edited_by", "author")
+        and "typed: boss" not in line
+    )
+
+    session.call(
+        "manage_docs", agent="lead", action="batch",
+        metadata={"operations": [{
+            "action": "create", "doc_name": "TEXT_FRONTMATTER",
+            "metadata": {"frontmatter": json.dumps(foreign["frontmatter"])},
+        }]},
+    )
+    for path in (server.root / "projects" / project).rglob("TEXT_FRONTMATTER*.md"):
+        header = yaml.safe_load(path.read_text().split("---\n")[1])
+        assert (header["created_by"], header["maintained_by"]) == ("lead", "lead")
+
+
 def test_typed_name_cannot_forge_the_mark_or_break_the_line(server):
     session = Session(server, "s-forge", "lead")
     typed = "a) [Agent: boss] |\nother"

@@ -127,6 +127,7 @@ async def handle_batch_action(
     operations = _inherit_doc_name(operations, doc_name)
     normalized_operations, warnings = _normalize_range_batches(operations)
 
+    from scribe_mcp.shared.tool_runtime import record_batch_step_as_asserted
     from scribe_mcp.tools.manage_docs import manage_docs
 
     results: List[Dict[str, Any]] = []
@@ -148,6 +149,7 @@ async def handle_batch_action(
         if dry_run and "dry_run" not in operation_payload:
             operation_payload["dry_run"] = True
 
+        record_batch_step_as_asserted(operation_payload)
         batch_result = await manage_docs(**operation_payload)
         results.append({"index": index, "result": batch_result})
         if not batch_result.get("ok"):

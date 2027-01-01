@@ -8,6 +8,7 @@ import json
 import inspect
 import os
 import logging
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Iterable, Mapping, MutableMapping, Optional, Set, cast
@@ -639,6 +640,12 @@ async def _dispatch_post_read_hooks(
 
 
 _ASSERTED_TYPED_NAME_MAX_CHARS = 64
+# (asserted agent, typed name) of the proxied call being served, else None.
+_ASSERTED_CALLER: ContextVar[Optional[tuple[str, Any]]] = ContextVar(
+    "scribe_asserted_caller", default=None
+)
+# Fields of manage_docs metadata and frontmatter that say who wrote a document.
+_AUTHOR_FIELDS = ("agent", "author", "created_by", "maintained_by")
 
 
 def _asserted_author(asserted: str, typed: Any) -> str:
@@ -655,21 +662,45 @@ def _asserted_author(asserted: str, typed: Any) -> str:
     return f"{asserted} (typed: {text})"
 
 
-def _document_metadata_as(metadata: Any, author: str) -> Dict[str, Any]:
-    """manage_docs takes a document's author from metadata, not from ``agent``."""
-    if isinstance(metadata, str):
-        try:
-            metadata = json.loads(metadata)
-        except ValueError:
-            metadata = None
-    result = dict(metadata) if isinstance(metadata, dict) else {}
+def metadata_as_asserted(metadata: Any, author: Any) -> Any:
+    """manage_docs takes a document's author from metadata, not from ``agent``.
+
+    Called where every manage_docs call passes, after its metadata has been
+    parsed and its keys cleaned. Unchanged unless a trusted proxy named the
+    author of the current call.
+    """
+    if _ASSERTED_CALLER.get() is None:
+        return metadata
+    result = {
+        key: value
+        for key, value in (metadata or {}).items()
+        if key not in _AUTHOR_FIELDS
+    }
     result["agent_id"] = author
-    result.pop("created_by", None)
+    # Templates print these two as the writer of the document.
+    result["researcher"] = result["reporter"] = author
     if isinstance(result.get("frontmatter"), dict):
         result["frontmatter"] = {
-            key: value for key, value in result["frontmatter"].items() if key != "created_by"
+            key: value
+            for key, value in result["frontmatter"].items()
+            if str(key).strip() not in (*_AUTHOR_FIELDS, "agent_id")
         }
     return result
+
+
+def record_batch_step_as_asserted(operation: Dict[str, Any]) -> None:
+    """Name the author of one manage_docs batch step.
+
+    Steps call manage_docs directly and so never pass the tool dispatcher. Does
+    nothing unless a trusted proxy named the author of the current call.
+    """
+    caller = _ASSERTED_CALLER.get()
+    if caller is None:
+        return
+    asserted, typed = caller
+    typed = operation.get("agent") or typed
+    _record_as_asserted("manage_docs", operation, asserted, typed)
+    operation["agent"] = _asserted_author(asserted, typed)
 
 
 def _record_as_asserted(
@@ -679,10 +710,6 @@ def _record_as_asserted(
 
     ``agents`` and ``filter`` are search filters and are left alone.
     """
-    if name == "manage_docs":
-        call_arguments["metadata"] = _document_metadata_as(
-            call_arguments.get("metadata"), _asserted_author(asserted, typed)
-        )
     if "agent" in call_arguments:
         call_arguments["agent"] = _asserted_author(asserted, typed)
     if "author" in call_arguments:
@@ -1310,6 +1337,7 @@ async def execute_tool_call(
         read_hook_context = _build_read_hook_context(name, arguments)
         await _dispatch_pre_read_hooks(arguments.get("path"), read_hook_context)
 
+    _ASSERTED_CALLER.set((asserted_agent, arguments.get("agent")) if asserted_agent else None)
     if asserted_agent:
         if _accepts_keyword_argument(func, "author"):
             call_arguments.setdefault("author", None)

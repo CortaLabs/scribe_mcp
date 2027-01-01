@@ -3223,6 +3223,10 @@ async def handle_manage_docs_request(
         end_line = healed_params["end_line"]
         template = healed_params["template"]
         metadata = healed_params["metadata"]
+        # Imported here: tool_runtime imports the tool layer.
+        from scribe_mcp.shared.tool_runtime import metadata_as_asserted
+
+        metadata = metadata_as_asserted(metadata, caller_agent)
         dry_run = healed_params["dry_run"]
         doc_name = healed_params["doc_name"]
         target_dir = healed_params["target_dir"]
