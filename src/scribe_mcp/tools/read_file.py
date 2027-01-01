@@ -23,6 +23,7 @@ from scribe_mcp.shared.execution_context import ExecutionContext
 from scribe_mcp.shared.logging_utils import compose_log_line, default_status_emoji, resolve_logging_context
 from scribe_mcp.utils.files import append_line
 from scribe_mcp.utils.frontmatter import parse_frontmatter
+from scribe_mcp.utils.path_denylist import is_folder_rule, matches_folder_rule
 from scribe_mcp.utils.sentinel_logs import append_sentinel_event
 from scribe_mcp.utils.response import default_formatter
 
@@ -209,6 +210,10 @@ def _matches_any(path_str: str, patterns: Iterable[str]) -> bool:
         if not pattern:
             continue
         normalized = _normalize_path(str(pattern))
+        if is_folder_rule(normalized):
+            if matches_folder_rule(path_posix, normalized):
+                return True
+            continue
         if _pattern_is_glob(normalized):
             if fnmatch(path_posix, normalized) or fnmatch(f"/{path_posix}", normalized):
                 return True

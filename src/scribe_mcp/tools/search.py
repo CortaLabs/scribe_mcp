@@ -23,6 +23,7 @@ from scribe_mcp.tool_contracts import read_only_local_tool
 from scribe_mcp.shared.execution_context import ExecutionContext
 from scribe_mcp.utils.response import default_formatter
 from scribe_mcp.utils.error_handler import ErrorHandler
+from scribe_mcp.utils.path_denylist import is_folder_rule, matches_folder_rule
 
 logger = logging.getLogger(__name__)
 
@@ -334,7 +335,10 @@ def _iterate_files(
 
 def _matches_any(path_str: str, patterns: List[str]) -> bool:
     for pat in patterns:
-        if pat.endswith("/"):
+        if is_folder_rule(pat):
+            if matches_folder_rule(path_str, pat):
+                return True
+        elif pat.endswith("/"):
             if f"/{pat}" in f"/{path_str}/" or path_str.startswith(pat):
                 return True
         elif fnmatch(path_str, pat) or pat in path_str:
