@@ -22,6 +22,7 @@ from scribe_mcp.server import app
 from scribe_mcp.tool_contracts import read_only_local_tool
 from scribe_mcp.shared.execution_context import ExecutionContext
 from scribe_mcp.utils.response import default_formatter
+from scribe_mcp.utils.path_denylist import denylist as path_denylist
 from scribe_mcp.utils.error_handler import ErrorHandler
 
 logger = logging.getLogger(__name__)
@@ -29,16 +30,6 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-
-_DEFAULT_DENYLIST = [
-    ".env",
-    ".git/",
-    ".scribe/registry/",
-    "~/.ssh",
-    "/etc",
-    "/proc",
-    "/sys",
-]
 
 # Directories to skip during traversal
 _SKIP_DIRS = {
@@ -350,9 +341,10 @@ def _is_denied(path: Path, repo_root: Path) -> bool:
     except ValueError:
         rel_str = None
 
-    if _matches_any(abs_str, _DEFAULT_DENYLIST):
+    denied = path_denylist(abs_str)
+    if _matches_any(abs_str, denied):
         return True
-    if rel_str and _matches_any(rel_str, _DEFAULT_DENYLIST):
+    if rel_str and _matches_any(rel_str, denied):
         return True
     return False
 

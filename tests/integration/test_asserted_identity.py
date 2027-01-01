@@ -50,15 +50,21 @@ class Server:
             "SCRIBE_DB_PATH": str(self.root / "scribe.db"),
             "SCRIBE_ROOT": str(self.root / "server"),
             "SCRIBE_STATE_PATH": str(self.root / "state.json"),
-            "SCRIBE_TRANSPORT_AUTH_TOKEN": self.token,
         }
+        command = [sys.executable, "-m", "scribe_mcp", "--transport", "sse", "--port", str(self.port)]
         if self.trust:
             env["SCRIBE_TRANSPORT_TRUST_ASSERTED_IDENTITY"] = "1"
+            command.append("--auth-token-stdin")
+        else:
+            env["SCRIBE_TRANSPORT_AUTH_TOKEN"] = self.token
         with open(self.root / "server.log", "ab") as log:
             self.process = subprocess.Popen(
-                [sys.executable, "-m", "scribe_mcp", "--transport", "sse", "--port", str(self.port)],
-                env=env, cwd=self.root / "server", stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                command, env=env, cwd=self.root / "server",
+                stdin=subprocess.PIPE, stdout=log, stderr=log,
             )
+        with self.process.stdin as stdin:
+            if self.trust:
+                stdin.write(f"{self.token}\n".encode())
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and self.process.poll() is None:
             try:

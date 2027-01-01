@@ -43,6 +43,11 @@ MCP Python SDK v2 and the wire protocol are separate version axes. The Scribe se
   The one exception is [trusted-proxy identity](#trusted-proxy-identity), which is off unless the operator turns it on.
 - Never silently downgrade a failed modern request. Authentication, authorization, protocol, transport, capability, timeout, TLS, and malformed-request failures stay failures. Legacy mode is entered only by explicit compatibility policy or a recognized legacy endpoint.
 - Legacy HTTP session continuity is supported only by the current single-worker, sticky-process deployment. Unknown-session and wrong-worker requests fail before dispatch; adding workers does not create a supported shared-session configuration.
+- `read_file` and `search` never return `.env`, `.env.*`, `runtime.env`, `/run/secrets`, `.git/`,
+  `.scribe/registry/`, `~/.ssh`, `/etc`, `/proc`, `/sys` or the file named by `SCRIBE_TRANSPORT_TOKEN_FILE`.
+  Templates without values (`.env.example`, `.env.sample`, `.env.template`, also `.env.<name>.example`) stay
+  readable; a link is judged by where it leads.
+  A repository's `denylist` adds to this list and cannot shorten it.
 - `0.0.0.0` guidance is only for managed deployments with explicit auth and private network controls.
 - Do not publish unauthenticated broad-bind deployment as supported.
 - Reachability alone does not make a deployment supported.
@@ -87,9 +92,19 @@ What changes while it is on:
 
 The transport token stays an operator-root credential. Whoever holds it can name any session and any author,
 and can use every REST endpoint, which this setting does not touch. The server accepts a session name it has
-never seen and treats it as a new, unbound session. Handing the token to the server through the environment
-leaves it readable in `/proc/<pid>/environ` to processes of the same user; `run_sse(auth_token=...)` with the
-token read from standard input avoids that.
+never seen and treats it as a new, unbound session.
+
+### Running the server for a proxy
+
+- Give the token on standard input: `scribe-server --transport sse --auth-token-stdin`. With the setting on,
+  the server does not start if the token is in its environment, which includes `.env` and `runtime.env`.
+- If the token is also kept in a file, name it in `SCRIBE_TRANSPORT_TOKEN_FILE` so that file tools never
+  return it.
+- Scribe runs `git` with a minimal environment and without `core.fsmonitor`.
+- `read_file` reads outside the repository only if the operator sets `SCRIBE_ALLOW_OUTSIDE_REPO_READS=1`.
+- The proxy removes every `Scribe-Asserted-*` and `Scribe-Application-Handle` header its clients send, and
+  forwards `/mcp` only.
+- Session names must not be guessable and must never be used again.
 
 With SQLite, as with PostgreSQL, a session keeps its project until it is ended or bound anew.
 

@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import os
 import subprocess
 from pathlib import Path
 from typing import Literal
+
+from scribe_mcp.config.settings import settings
 
 
 ContextSource = Literal["manual", "pyproject", "git_tag", "git_commit", "unknown"]
@@ -121,10 +124,23 @@ def _maybe_git_dirty(repo_root: Path | None) -> bool | None:
 
 
 
+# git needs these to run and to find its user configuration, and nothing else.
+_GIT_ENV_NAMES = (
+    "PATH", "HOME", "XDG_CONFIG_HOME", "LANG", "LC_ALL", "TMPDIR",
+    "SYSTEMROOT", "USERPROFILE",
+)
+
+
 def _run_git(repo_root: Path | None, args: list[str]) -> str | None:
+    command, env = ["git", *args], None
+    if settings.transport_trust_asserted_identity:
+        # The repository's own settings may name a monitor program: start none.
+        command = ["git", "-c", "core.fsmonitor=false", *args]
+        env = {name: os.environ[name] for name in _GIT_ENV_NAMES if name in os.environ}
     try:
         result = subprocess.run(
-            ["git", *args],
+            command,
+            env=env,
             cwd=str(repo_root) if repo_root else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

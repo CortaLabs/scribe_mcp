@@ -33,6 +33,7 @@ import dataclasses
 import datetime
 import hashlib
 import hmac
+import os
 import json
 import logging
 import secrets
@@ -138,6 +139,16 @@ def _resolve_transport_runtime(
         raise RuntimeError(
             "SSE/REST transport requires SCRIBE_TRANSPORT_AUTH_TOKEN (or auth_token=...) so "
             "network requests cannot reach the server anonymously."
+        )
+    if runtime_settings.transport_trust_asserted_identity and (
+        os.environ.get("SCRIBE_TRANSPORT_AUTH_TOKEN")
+        or os.environ.get("SCRIBE_AUTH_TOKEN")
+        or resolved_auth_token in os.environ.values()
+    ):
+        # The environment includes what .env and runtime.env files set.
+        raise RuntimeError(
+            "Trusted-proxy identity takes the token on standard input only "
+            "(--auth-token-stdin). Remove it from the environment, .env and runtime.env."
         )
     return runtime_settings, policy, resolved_auth_token
 

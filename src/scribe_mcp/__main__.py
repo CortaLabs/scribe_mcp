@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import sys
 from collections.abc import Sequence
 
 from scribe_mcp.config.settings import Settings
@@ -45,7 +46,15 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=runtime_settings.transport_host,
         help="Host for SSE transport (default: 127.0.0.1, env: SCRIBE_TRANSPORT_HOST)",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--auth-token-stdin",
+        action="store_true",
+        help="Read the transport token from the first line of standard input (sse only)",
+    )
+    args = parser.parse_args(argv)
+    if args.auth_token_stdin and args.transport != "sse":
+        parser.error("--auth-token-stdin needs --transport sse")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -53,7 +62,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.transport == "sse":
         from scribe_mcp.server_sse import run_sse
 
-        asyncio.run(run_sse(host=args.host, port=args.port))
+        token = None
+        if args.auth_token_stdin:
+            token = sys.stdin.readline().strip()
+            if not token:
+                raise SystemExit("--auth-token-stdin: no token on standard input")
+        asyncio.run(run_sse(host=args.host, port=args.port, auth_token=token))
     else:
         from scribe_mcp.server import main as server_main
 
